@@ -107,8 +107,14 @@ function linePossible(auto, vals, scratch) {
     }
   }
   const can0 = scratch.can0, can1 = scratch.can1;
-  let ok = true;
+  let ok = false;
+  for (const s of reachB[L]) if (fwdS[L * S + s] === id && fwd[L * S + s]) ok = true;
   for (let i = 0; i < L; i++) {
+    if (vals[i] !== -1) {
+      can0[i] = ok && vals[i] === 0 ? 1 : 0;
+      can1[i] = ok && vals[i] === 1 ? 1 : 0;
+      continue;
+    }
     const base = i * S, nb = (i + 1) * S;
     let c0 = 0, c1 = 0;
     for (const s of reachF[i]) {
@@ -116,14 +122,7 @@ function linePossible(auto, vals, scratch) {
       if (t0[s] >= 0 && reachBFlag[i + 1][t0[s]] && bwdS[nb + t0[s]] === id && bwd[nb + t0[s]]) c0 = 1;
       if (t1[s] >= 0 && reachBFlag[i + 1][t1[s]] && bwdS[nb + t1[s]] === id && bwd[nb + t1[s]]) c1 = 1;
     }
-    if (vals[i] === 0) c1 = 0;
-    if (vals[i] === 1) c0 = 0;
     can0[i] = c0; can1[i] = c1;
-    if (!c0 && !c1) ok = false;
-  }
-  if (ok) {
-    let any = 0; for (const s of reachB[L]) if (fwdS[L * S + s] === id && fwd[L * S + s]) any = 1;
-    if (!any) ok = false;
   }
   return ok;
 }
@@ -566,6 +565,7 @@ class CDCL {
     this.dirtyInQ = new Uint8Array(this.solver.lines.length).fill(1);
     this.dirtyQ = this.solver.lines.map((_, i) => i);
     this.dirtyQh = 0;
+    this.thCache = new Array(this.solver.lines.length).fill(null);
     this.lineUnknown = new Int32Array(this.solver.lines.length);
     for (let li = 0; li < this.solver.lines.length; li++) this.lineUnknown[li] = this.solver.lines[li].cells.length;
     this.trail = []; this.trailLim = []; this.qhead = 0;
@@ -742,6 +742,72 @@ class CDCL {
     }
     return roots;
   }
+  // Incremental cached line check for theory: returns {ok, forced:[[cell,val,pos]]}
+  thLineCheck(li, vals) {
+    const solver = this.solver;
+    const line = solver.lines[li], auto = line.auto;
+    const { L, S, t0, t1, start, reachF, reachB, reachBFlag } = auto;
+    let cache = this.thCache[li];
+    if (!cache) {
+      cache = {
+        vals: new Int8Array(L).fill(-2),
+        fwd: new Uint8Array((L + 1) * S), bwd: new Uint8Array((L + 1) * S),
+        ok: false, forced: [],
+      };
+      this.thCache[li] = cache;
+    }
+    const { fwd, bwd } = cache;
+    let firstDiff = -1, lastDiff = -1;
+    for (let i = 0; i < L; i++) if (vals[i] !== cache.vals[i]) { if (firstDiff < 0) firstDiff = i; lastDiff = i; }
+    if (firstDiff < 0) return cache;
+    const fresh = cache.vals[0] === -2;
+    if (fresh) {
+      for (let i = 0; i <= L; i++) { for (const s of reachF[i]) fwd[i * S + s] = 0; for (const s of reachB[i]) bwd[i * S + s] = 0; }
+      fwd[start] = 1;
+      firstDiff = 0; lastDiff = L - 1;
+    }
+    for (let i = firstDiff; i < L; i++) {
+      const v = vals[i], base = i * S, nb = (i + 1) * S;
+      for (const s of reachF[i + 1]) fwd[nb + s] = 0;
+      for (const s of reachF[i]) {
+        if (!fwd[base + s]) continue;
+        if (v !== 1 && t0[s] >= 0) fwd[nb + t0[s]] = 1;
+        if (v !== 0 && t1[s] >= 0) fwd[nb + t1[s]] = 1;
+      }
+    }
+    if (fresh) for (const s of reachB[L]) bwd[L * S + s] = 1;
+    for (let i = lastDiff; i >= 0; i--) {
+      const v = vals[i], base = i * S, nb = (i + 1) * S;
+      for (const s of reachB[i]) {
+        let okv = 0;
+        if (v !== 1 && t0[s] >= 0 && reachBFlag[i + 1][t0[s]] && bwd[nb + t0[s]]) okv = 1;
+        if (!okv && v !== 0 && t1[s] >= 0 && reachBFlag[i + 1][t1[s]] && bwd[nb + t1[s]]) okv = 1;
+        bwd[base + s] = okv;
+      }
+    }
+    let ok = false;
+    for (const s of reachB[L]) if (fwd[L * S + s]) ok = true;
+    const forced = [];
+    if (ok) {
+      for (let i = 0; i < L; i++) {
+        if (vals[i] !== -1) continue;
+        const base = i * S, nb = (i + 1) * S;
+        let c0 = 0, c1 = 0;
+        for (const s of reachF[i]) {
+          if (!fwd[base + s]) continue;
+          if (t0[s] >= 0 && reachBFlag[i + 1][t0[s]] && bwd[nb + t0[s]]) c0 = 1;
+          if (t1[s] >= 0 && reachBFlag[i + 1][t1[s]] && bwd[nb + t1[s]]) c1 = 1;
+        }
+        if (c0 && !c1) forced.push([line.cells[i], 0, i]);
+        else if (c1 && !c0) forced.push([line.cells[i], 1, i]);
+      }
+    }
+    cache.vals.set(vals.subarray(0, L));
+    cache.ok = ok; cache.forced = forced;
+    const frac = ((L - firstDiff) + (lastDiff + 1)) / (2 * L);
+    solver.work.lineOps += Math.round(auto.reachWork * (0.3 + 0.7 * frac));
+    return cache;
+  }
   // Theory propagation: exact line reasoning over current cell assignments.
   // Returns {ci} on theory conflict, {forced:true} if cells were enqueued,
   // {budget:true} if the line-work cap is hit, else {}.
@@ -763,8 +829,8 @@ class CDCL {
         vals[i] = a;
         if (a !== -1) assigned.push(cells[i]);
       }
-      solver.work.lineOps += auto.reachWork;
-      const ok = linePossible(auto, vals, scratch);
+      const th = this.thLineCheck(li, vals);
+      const ok = th.ok;
       const falseLitOf = c => litOf(c + 1, this.assign[c + 1] === 1);
       const lbdOf = vars => { const s = new Set(); for (const v of vars) if (this.level[v] > 0) s.add(this.level[v]); return Math.max(1, s.size); };
       if (!ok) {
@@ -783,12 +849,7 @@ class CDCL {
         const ci = this.addLearnt(lits, lbdOf(subset.map(c => c + 1)));
         return { ci, theory: true };
       }
-      const forced = [];
-      for (let i = 0; i < cells.length; i++) {
-        if (vals[i] !== -1) continue;
-        if (scratch.can0[i] && !scratch.can1[i]) forced.push([cells[i], 0, i]);
-        else if (scratch.can1[i] && !scratch.can0[i]) forced.push([cells[i], 1, i]);
-      }
+      const forced = th.forced;
       if (forced.length === 0) continue;
       // antecedents: all assigned cells in the line (valid explanation; no minimization)
       const subset = assigned;
