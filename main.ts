@@ -77,11 +77,12 @@ function buildAutomaton(clue, L) {
       curB = prev; reachB[i] = Int32Array.from(curB);
     }
   }
-  return { clue, L, k, S, t0, t1, accept, start, reachF, reachB };
+  const reachBFlag = reachB.map(list => { const f = new Uint8Array(S); for (const s of list) f[s] = 1; return f; });
+  return { clue, L, k, S, t0, t1, accept, start, reachF, reachB, reachBFlag };
 }
 // vals: Int8Array length L (-1 unknown, 0, 1). Returns ok; can0/can1 in scratch.
 function linePossible(auto, vals, scratch) {
-  const { L, S, t0, t1, accept, start, reachF, reachB } = auto;
+  const { L, S, t0, t1, accept, start, reachF, reachB, reachBFlag } = auto;
   const fwd = scratch.fwd, bwd = scratch.bwd;
   for (let i = 0; i <= L; i++) { for (const s of reachF[i]) fwd[i * S + s] = 0; for (const s of reachB[i]) bwd[i * S + s] = 0; }
   fwd[start] = 1;
@@ -98,8 +99,8 @@ function linePossible(auto, vals, scratch) {
     const v = vals[i], base = i * S, nb = (i + 1) * S;
     for (const s of reachB[i]) {
       let ok = 0;
-      if (v !== 1 && t0[s] >= 0 && bwd[nb + t0[s]]) ok = 1;
-      if (!ok && v !== 0 && t1[s] >= 0 && bwd[nb + t1[s]]) ok = 1;
+      if (v !== 1 && t0[s] >= 0 && reachBFlag[i + 1][t0[s]] && bwd[nb + t0[s]]) ok = 1;
+      if (!ok && v !== 0 && t1[s] >= 0 && reachBFlag[i + 1][t1[s]] && bwd[nb + t1[s]]) ok = 1;
       bwd[base + s] = ok;
     }
   }
@@ -110,9 +111,11 @@ function linePossible(auto, vals, scratch) {
     let c0 = 0, c1 = 0;
     for (const s of reachF[i]) {
       if (!fwd[base + s]) continue;
-      if (t0[s] >= 0 && bwd[nb + t0[s]]) c0 = 1;
-      if (t1[s] >= 0 && bwd[nb + t1[s]]) c1 = 1;
+      if (t0[s] >= 0 && reachBFlag[i + 1][t0[s]] && bwd[nb + t0[s]]) c0 = 1;
+      if (t1[s] >= 0 && reachBFlag[i + 1][t1[s]] && bwd[nb + t1[s]]) c1 = 1;
     }
+    if (vals[i] === 0) c1 = 0;
+    if (vals[i] === 1) c0 = 0;
     can0[i] = c0; can1[i] = c1;
     if (!c0 && !c1) ok = false;
   }
@@ -226,8 +229,10 @@ class PuzzleSolver {
     return true;
   }
   basePropagate() {
+    if (this.baseDone) return this.resetToBase();
     if (!this.propagate(null)) return false;
     for (let i = 0; i < this.N; i++) if (this.grid[i] !== -1) this.kind[i] = 1;
+    this.baseDone = true;
     return true;
   }
   snapshot() { return { grid: Int8Array.from(this.grid), kind: Uint8Array.from(this.kind) }; }
@@ -243,7 +248,7 @@ const LOGIT_CLAMP = 30;
 function sigmoid(x) { return x >= 0 ? 1 / (1 + Math.exp(-x)) : (e => e / (1 + e))(Math.exp(x)); }
 // One factor->variable update for a line. Returns max |message change|, or -1 on contradiction.
 PuzzleSolver.prototype.bpFactor = function (line, damping) {
-  const { L, S, t0, t1, accept, start, reachF, reachB } = line.auto;
+  const { L, S, t0, t1, accept, start, reachF, reachB, reachBFlag } = line.auto;
   const sc = this.scratch, alpha = sc.alpha, beta = sc.beta, w1 = sc.w1;
   const other = line.isRow ? this.colMsg : this.rowMsg;
   const mine = line.isRow ? this.rowMsg : this.colMsg;
@@ -279,8 +284,8 @@ PuzzleSolver.prototype.bpFactor = function (line, damping) {
     let sum = 0;
     for (const s of reachB[i]) {
       let v = 0;
-      if (p0 > 0 && t0[s] >= 0) v += p0 * beta[nb + t0[s]];
-      if (p1 > 0 && t1[s] >= 0) v += p1 * beta[nb + t1[s]];
+      if (p0 > 0 && t0[s] >= 0 && reachBFlag[i + 1][t0[s]]) v += p0 * beta[nb + t0[s]];
+      if (p1 > 0 && t1[s] >= 0 && reachBFlag[i + 1][t1[s]]) v += p1 * beta[nb + t1[s]];
       beta[base + s] = v; sum += v;
     }
     if (sum === 0) return -1;
@@ -295,8 +300,8 @@ PuzzleSolver.prototype.bpFactor = function (line, damping) {
     let n1 = 0, n0 = 0;
     for (const s of reachF[i]) {
       const a = alpha[base + s]; if (a === 0) continue;
-      if (t0[s] >= 0) n0 += a * p0 * beta[nb + t0[s]];
-      if (t1[s] >= 0) n1 += a * p1 * beta[nb + t1[s]];
+      if (t0[s] >= 0 && reachBFlag[i + 1][t0[s]]) n0 += a * p0 * beta[nb + t0[s]];
+      if (t1[s] >= 0 && reachBFlag[i + 1][t1[s]]) n1 += a * p1 * beta[nb + t1[s]];
     }
     const tot = n0 + n1;
     if (tot === 0) return -1;
@@ -349,6 +354,7 @@ PuzzleSolver.prototype.decimateRound = function (thresh, topFrac) {
     const b = this.belief(c);
     if (Math.abs(b) <= thresh && rank >= topN) break;
     if (this.grid[c] !== -1) continue; // derived by earlier propagation in this round
+    if (this.banned && this.banned[c]) continue;
     const v = b >= 0 ? 1 : 0;
     const snap = this.snapshot();
     this.grid[c] = v; this.kind[c] = 2;
@@ -372,7 +378,9 @@ function buildEncoding(solver) {
   let nVars = N;
   const clauses = []; // arrays of lits, size>=2
   const units = [];   // lits
-  const newVar = () => ++nVars;
+  const varInfo = [null];
+  for (let c = 0; c < N; c++) varInfo.push({ type: 'cell', c });
+  const newVar = info => { varInfo.push(info || { type: 'aux' }); return ++nVars; };
   const addClause = lits => { if (lits.length === 1) units.push(lits[0]); else clauses.push(lits); };
   const cellLit = (c, neg) => litOf(c + 1, neg);
   for (const line of solver.lines) {
@@ -386,9 +394,9 @@ function buildEncoding(solver) {
     }
     const q = [], p = [];
     for (let j = 0; j < k; j++) {
-      q.push([]); for (let s = 0; s <= L + 1; s++) q[j].push(newVar());
+      q.push([]); for (let s = 0; s <= L + 1; s++) q[j].push(newVar({ type: 'q', line: line.isRow ? 'r' + line.idx : 'c' + line.idx, j, s }));
       p.push(new Map());
-      for (let s = sMin[j]; s <= sMax[j]; s++) p[j].set(s, newVar());
+      for (let s = sMin[j]; s <= sMax[j]; s++) p[j].set(s, newVar({ type: 'p', line: line.isRow ? 'r' + line.idx : 'c' + line.idx, j, s }));
     }
     for (let j = 0; j < k; j++) {
       for (let s = 0; s <= L; s++) addClause([litOf(q[j][s + 1], true), litOf(q[j][s], false)]);
@@ -416,7 +424,7 @@ function buildEncoding(solver) {
       addClause(lits);
     }
   }
-  return { nVars, clauses, units };
+  return { nVars, clauses, units, varInfo };
 }
 
 class CDCL {
@@ -475,7 +483,7 @@ class CDCL {
       const lits = this.clauses[ci].lits;
       this.watch[lits[0]].push(ci); this.watch[lits[1]].push(ci);
     }
-    this.assign.fill(-1); this.reason.fill(-1); this.level.fill(0);
+    this.assign.fill(-1); this.reason.fill(-1); this.level.fill(0); this.seen.fill(0);
     this.trail = []; this.trailLim = []; this.qhead = 0;
     this.decisionLevel = 0; this.cellsAssigned = 0; this.conflicts = 0; this.restarts = 0;
     this.heap = []; this.heapPos.fill(-1);
@@ -569,6 +577,7 @@ class CDCL {
     } while (pathC > 0);
     learnt[0] = negLit(p);
     this.varInc *= 1 / 0.95;
+    for (let i = 1; i < learnt.length; i++) this.seen[varOf(learnt[i])] = 0;
     let bt = 0;
     for (let i = 1; i < learnt.length; i++) bt = Math.max(bt, this.level[varOf(learnt[i])]);
     if (learnt.length > 1) lbd++; // UIP level counts too
@@ -690,7 +699,7 @@ PuzzleSolver.prototype.resetToBase = function () {
   return this.propagate(null);
 };
 PuzzleSolver.prototype.unfixCells = function (cells) {
-  for (const c of cells) if (this.kind[c] === 2) { this.kind[c] = 0; this.grid[c] = -1; }
+  for (const c of cells) if (this.kind[c] === 2) { this.kind[c] = 0; this.grid[c] = -1; if (this.banned) this.banned[c] = 1; }
 };
 PuzzleSolver.prototype.unfixLowest = function (frac) {
   const dec = [];
@@ -720,28 +729,42 @@ PuzzleSolver.prototype.ensureCDCL = function () {
 // One BP+decimation+CDCL-repair attempt. Returns true if solved.
 PuzzleSolver.prototype.attempt = function (cfg, budgets) {
   if (!this.resetToBase()) return false;
+  this.banned = new Uint8Array(this.N);
   if (this.isComplete()) { if (this.verifyGrid(this.grid)) { this.solution = Int8Array.from(this.grid); return true; } return false; }
   const bpStart = this.work.bpOps;
-  for (let round = 0; round < 90; round++) {
-    const r = this.runBP(25, 0.01, 0.3, bpStart + budgets.bpOps);
-    if (r === 'contra') break;
-    const comp = this.completionGrid();
-    if (this.verifyGrid(comp)) { this.solution = comp; return true; }
-    if (this.countFixed() >= cfg.target * this.N) break;
-    const newly = this.decimateRound(cfg.thresh, cfg.topFrac);
-    if (this.isComplete()) {
-      if (this.verifyGrid(this.grid)) { this.solution = Int8Array.from(this.grid); return true; }
-      break;
+  const bpDecimate = () => {
+    for (let round = 0; round < 120; round++) {
+      const r = this.runBP(30, 0.005, 0.3, bpStart + budgets.bpOps);
+      if (r === 'contra') return;
+      const comp = this.completionGrid();
+      if (this.verifyGrid(comp)) { this.solution = comp; return; }
+      if (this.countFixed() >= cfg.target * this.N) return;
+      const newly = this.decimateRound(cfg.thresh, cfg.topFrac);
+      if (this.isComplete()) {
+        if (this.verifyGrid(this.grid)) this.solution = Int8Array.from(this.grid);
+        return;
+      }
+      if (newly === 0) return;
+      if (this.work.bpOps - bpStart > budgets.bpOps) return;
     }
-    if (newly === 0) break;
-    if (this.work.bpOps - bpStart > budgets.bpOps) break;
-  }
+  };
+  bpDecimate();
+  if (this.solution) return true;
   const cdcl = this.ensureCDCL();
   if (process.env.NONO_DEBUG) console.error(`  attempt thresh=${cfg.thresh} target=${cfg.target} fixed=${this.countFixed()}/${this.N} bpOps=${this.work.bpOps}`);
-  for (let coreRound = 0; coreRound <= 6; coreRound++) {
+  for (let coreRound = 0; coreRound < 40; coreRound++) {
     const res = cdcl.solve(this.cellUnits(true), budgets.conflicts);
-    if (process.env.NONO_DEBUG) console.error(`  cdcl round=${coreRound} status=${res.status} core=${res.coreCells ? res.coreCells.length : '-'} conflicts=${cdcl.conflicts} trail=${cdcl.trail.length}`);
+    if (process.env.NONO_DEBUG) console.error(`  cdcl round=${coreRound} status=${res.status} core=${res.coreCells ? res.coreCells.length : '-'} conflicts=${cdcl.conflicts} trail=${cdcl.trail.length} fixed=${this.countFixed()}`);
     if (res.status === 'sat') { if (this.verifyGrid(res.grid)) { this.solution = res.grid; return true; } break; }
+    if (res.status === 'unknown') {
+      // search budget exhausted with current fixings: release weakest decimated cells and retry once in a while
+      if (coreRound % 3 === 2 && this.unfixLowest(0.08) > 0) {
+        if (!this.recomputeDerived()) break;
+        for (let c = 0; c < this.N; c++) cdcl.polarity[c + 1] = this.belief(c) >= 0 ? 1 : 0;
+        continue;
+      }
+      break;
+    }
     if (res.status !== 'unsat0') break;
     if (res.coreCells.length > 0) this.unfixCells(res.coreCells);
     else if (this.unfixLowest(0.05) === 0) break;
@@ -750,7 +773,8 @@ PuzzleSolver.prototype.attempt = function (cfg, budgets) {
     while (!ok && guard++ < 8) { if (this.unfixLowest(0.1) === 0) break; ok = this.recomputeDerived(); }
     if (!ok) break;
     if (this.isComplete() && this.verifyGrid(this.grid)) { this.solution = Int8Array.from(this.grid); return true; }
-    this.runBP(10, 0.02, 0.3, bpStart + budgets.bpOps * 2);
+    bpDecimate();
+    if (this.solution) return true;
     for (let c = 0; c < this.N; c++) cdcl.polarity[c + 1] = this.belief(c) >= 0 ? 1 : 0;
   }
   return false;
@@ -870,12 +894,12 @@ function solveOne(solver, pass) {
   let iterCost = 0;
   for (const line of solver.lines) iterCost += 2 * line.auto.L * line.auto.S;
   if (pass === 1) {
-    const budgets = { bpOps: iterCost * 320, conflicts: 40000 };
-    if (solver.attempt({ thresh: 6, topFrac: 0.02, target: 0.95 }, budgets)) return true;
+    const budgets = { bpOps: iterCost * 700, conflicts: 60000 };
+    if (solver.attempt({ thresh: 6, topFrac: 0.03, target: 0.95 }, budgets)) return true;
     solver.localSearch(3000);
     return !!solver.solution;
   }
-  const budgets = { bpOps: iterCost * 900, conflicts: 160000 };
+  const budgets = { bpOps: iterCost * 1600, conflicts: 200000 };
   if (solver.attempt({ thresh: 9, topFrac: 0.01, target: 0.90 }, budgets)) return true;
   if (solver.fullCDCL(220000)) return true;
   if (solver.attempt({ thresh: 4, topFrac: 0.03, target: 0.97 }, budgets)) return true;
@@ -911,4 +935,5 @@ function main() {
     }
   }
 }
-main();
+export { PuzzleSolver, parsePuzzle, buildEncoding, CDCL, buildAutomaton, linePossible, makeScratch, litOf, varOf };
+if (!process.env.NONO_LIB) main();
