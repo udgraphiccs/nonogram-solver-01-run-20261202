@@ -357,34 +357,48 @@ PuzzleSolver.prototype.completionGrid = function () {
   for (let c = 0; c < this.N; c++) g[c] = this.grid[c] !== -1 ? this.grid[c] : (this.belief(c) >= 0 ? 1 : 0);
   return g;
 };
-// Decimation round: fix confident cells greedily, each followed by exact
-// propagation; on contradiction try the opposite value, else leave unfixed.
-// Returns number of newly decimated cells.
+// Batch decimation: fix a batch of confident cells, propagate once; on
+// contradiction split the batch recursively. Single-cell contradiction tries
+// the opposite value, else bans the cell for this attempt.
 PuzzleSolver.prototype.decimateRound = function (thresh, topFrac) {
   const unfixed = [];
-  for (let c = 0; c < this.N; c++) if (this.grid[c] === -1) unfixed.push(c);
+  for (let c = 0; c < this.N; c++) if (this.grid[c] === -1 && !(this.banned && this.banned[c])) unfixed.push(c);
   if (unfixed.length === 0) return 0;
   unfixed.sort((a, b) => (Math.abs(this.belief(b)) - Math.abs(this.belief(a))) || (a - b));
   const topN = Math.max(1, Math.ceil(unfixed.length * topFrac));
-  let newly = 0;
+  const batch = [];
   for (let rank = 0; rank < unfixed.length; rank++) {
     const c = unfixed[rank];
-    const b = this.belief(c);
-    if (Math.abs(b) <= thresh && rank >= topN) break;
-    if (this.grid[c] !== -1) continue; // derived by earlier propagation in this round
-    if (this.banned && this.banned[c]) continue;
-    const v = b >= 0 ? 1 : 0;
-    if (!this._snapG) { this._snapG = new Int8Array(this.N); this._snapK = new Uint8Array(this.N); }
-    this._snapG.set(this.grid); this._snapK.set(this.kind);
-    const restore = () => { this.grid.set(this._snapG); this.kind.set(this._snapK); };
-    this.grid[c] = v; this.kind[c] = 2;
-    if (this.propagate([(c / this.W) | 0, this.H + (c % this.W)])) { newly++; continue; }
-    restore();
-    // opposite value is forced by line logic given current fixings, if consistent
-    this.grid[c] = 1 - v; this.kind[c] = 2;
-    if (this.propagate([(c / this.W) | 0, this.H + (c % this.W)])) { newly++; continue; }
-    restore(); // both contradict: earlier fixings suspect; leave for CDCL core expansion
+    if (Math.abs(this.belief(c)) <= thresh && rank >= topN) break;
+    batch.push(c);
   }
+  if (batch.length === 0) return 0;
+  const seedOf = cells => {
+    const seen = new Set(), seed = [];
+    for (const c of cells) {
+      const r = (c / this.W) | 0, col = this.H + (c % this.W);
+      if (!seen.has(r)) { seen.add(r); seed.push(r); }
+      if (!seen.has(col)) { seen.add(col); seed.push(col); }
+    }
+    return seed;
+  };
+  const applyBatch = cells => {
+    const snap = this.snapshot();
+    for (const c of cells) { this.grid[c] = this.belief(c) >= 0 ? 1 : 0; this.kind[c] = 2; }
+    if (this.propagate(seedOf(cells))) return cells.length;
+    this.restore(snap);
+    if (cells.length === 1) {
+      const c = cells[0], v = this.belief(c) >= 0 ? 1 : 0;
+      this.grid[c] = 1 - v; this.kind[c] = 2;
+      if (this.propagate(seedOf(cells))) return 1;
+      this.restore(snap);
+      if (this.banned) this.banned[c] = 1;
+      return 0;
+    }
+    const mid = cells.length >> 1;
+    return applyBatch(cells.slice(0, mid)) + applyBatch(cells.slice(mid));
+  };
+  const newly = applyBatch(batch);
   this.bpNeedAll = true;
   return newly;
 };
@@ -521,6 +535,9 @@ class CDCL {
       if (lits.length >= 3) { this.watch[lits[0]].push(ci); this.watch[lits[1]].push(ci); }
     }
     this.assign.fill(-1); this.reason.fill(-1); this.level.fill(0); this.seen.fill(0);
+    this.dirtyInQ = new Uint8Array(this.solver.lines.length).fill(1);
+    this.dirtyQ = this.solver.lines.map((_, i) => i);
+    this.dirtyQh = 0;
     this.trail = []; this.trailLim = []; this.qhead = 0;
     this.decisionLevel = 0; this.cellsAssigned = 0; this.conflicts = 0; this.restarts = 0;
     this.heap = []; this.heapPos.fill(-1);
@@ -534,8 +551,14 @@ class CDCL {
     this.level[v] = this.decisionLevel;
     this.reason[v] = reason;
     this.trail.push(l);
-    if (v <= this.solver.N) this.cellsAssigned++;
+    if (v <= this.solver.N) { this.cellsAssigned++; this.markDirtyCell(v - 1); }
     return true;
+  }
+  markDirtyCell(c) {
+    if (!this.dirtyInQ) return;
+    const r = (c / this.solver.W) | 0, col = this.solver.H + (c % this.solver.W);
+    if (!this.dirtyInQ[r]) { this.dirtyInQ[r] = 1; this.dirtyQ.push(r); }
+    if (!this.dirtyInQ[col]) { this.dirtyInQ[col] = 1; this.dirtyQ.push(col); }
   }
   propagate() {
     const assign = this.assign, clauses = this.clauses;
@@ -591,7 +614,7 @@ class CDCL {
       const v = varOf(this.trail[i]);
       this.polarity[v] = this.assign[v];
       this.assign[v] = -1; this.reason[v] = -1;
-      if (v <= this.solver.N) this.cellsAssigned--;
+      if (v <= this.solver.N) { this.cellsAssigned--; this.markDirtyCell(v - 1); }
       this.heapInsert(v);
     }
     this.trail.length = target;
@@ -679,8 +702,85 @@ class CDCL {
     }
     return roots;
   }
+  // Theory propagation: exact line reasoning over current cell assignments.
+  // Returns {ci} on theory conflict, {forced:true} if cells were enqueued,
+  // {budget:true} if the line-work cap is hit, else {}.
+  theoryCheck(lineCap) {
+    const solver = this.solver, scratch = solver.scratch;
+    let forcedAny = false;
+    while (this.dirtyQh < this.dirtyQ.length) {
+      const li = this.dirtyQ[this.dirtyQh++];
+      if (!this.dirtyInQ[li]) continue;
+      this.dirtyInQ[li] = 0;
+      if (solver.work.lineOps > lineCap) return { budget: true };
+      const line = solver.lines[li], auto = line.auto, cells = line.cells;
+      const vals = scratch.vals;
+      const assigned = [];
+      for (let i = 0; i < cells.length; i++) {
+        const a = this.assign[cells[i] + 1];
+        vals[i] = a;
+        if (a !== -1) assigned.push(cells[i]);
+      }
+      solver.work.lineOps += auto.L * auto.S;
+      const ok = linePossible(auto, vals, scratch);
+      const falseLitOf = c => litOf(c + 1, this.assign[c + 1] === 1);
+      const lbdOf = vars => { const s = new Set(); for (const v of vars) if (this.level[v] > 0) s.add(this.level[v]); return Math.max(1, s.size); };
+      if (!ok) {
+        // minimize responsible assigned subset by deletion
+        let subset = assigned.slice();
+        for (const c of assigned) {
+          if (subset.length <= 1) break;
+          const trial = subset.filter(x => x !== c);
+          const tset = new Set(trial);
+          for (let i = 0; i < cells.length; i++) vals[i] = tset.has(cells[i]) ? this.assign[cells[i] + 1] : -1;
+          solver.work.lineOps += auto.L * auto.S;
+          if (!linePossible(auto, vals, scratch)) subset = trial;
+        }
+        const lits = subset.map(falseLitOf).sort((a, b) => this.level[varOf(b)] - this.level[varOf(a)]);
+        const ci = this.addLearnt(lits, lbdOf(subset.map(c => c + 1)));
+        return { ci, theory: true };
+      }
+      const forced = [];
+      for (let i = 0; i < cells.length; i++) {
+        if (vals[i] !== -1) continue;
+        if (scratch.can0[i] && !scratch.can1[i]) forced.push([cells[i], 0, i]);
+        else if (scratch.can1[i] && !scratch.can0[i]) forced.push([cells[i], 1, i]);
+      }
+      if (forced.length === 0) continue;
+      // minimize antecedent subset that still forces all forced cells
+      let subset = assigned.slice();
+      if (subset.length > 0) {
+        for (const c of assigned) {
+          if (subset.length === 0) break;
+          const trial = subset.filter(x => x !== c);
+          const tset = new Set(trial);
+          for (let i = 0; i < cells.length; i++) vals[i] = tset.has(cells[i]) ? this.assign[cells[i] + 1] : -1;
+          solver.work.lineOps += auto.L * auto.S;
+          if (!linePossible(auto, vals, scratch)) continue;
+          let still = true;
+          for (const [fc, fv, pos] of forced) {
+            if (fv === 0 ? scratch.can1[pos] : scratch.can0[pos]) { still = false; break; }
+          }
+          if (still) subset = trial;
+        }
+      }
+      const anteLits = subset.map(falseLitOf).sort((a, b) => this.level[varOf(b)] - this.level[varOf(a)]);
+      const lbd = lbdOf([...subset.map(c => c + 1), 0].map(v => v === 0 ? -1 : v).filter(v => v > 0));
+      for (const [fc, fv] of forced) {
+        if (this.assign[fc + 1] !== -1) continue;
+        const fl = litOf(fc + 1, fv === 0);
+        const ci = this.addLearnt([fl, ...anteLits], Math.max(1, lbd));
+        this.enqueue(fl, ci);
+        forcedAny = true;
+      }
+    }
+    this.dirtyQ = []; this.dirtyQh = 0;
+    return forcedAny ? { forced: true } : {};
+  }
   // units: extra cell unit lits (base+decimated). Returns {status, coreCells?}
-  solve(cellUnits, conflictBudget) {
+  solve(cellUnits, conflictBudget, caps) {
+    const lineCap = caps && caps.lineCap !== undefined ? caps.lineCap : Infinity;
+    const propsCap = caps && caps.propsCap !== undefined ? caps.propsCap : Infinity;
     this.reset();
     this.conflictVar = 0;
     for (const u of this.enc.units) if (!this.enqueue(u, -1)) { this.conflictVar = varOf(u); return { status: 'unsat0', coreCells: this.coreCellsFrom(-1) }; }
@@ -696,8 +796,21 @@ class CDCL {
     let nextReduce = 2000;
     for (;;) {
       conflict = this.propagate();
+      let isTheory = false;
+      if (conflict < 0) {
+        const th = this.theoryCheck(lineCap);
+        if (th.budget) return { status: 'unknown' };
+        if (th.ci !== undefined) { conflict = th.ci; isTheory = true; }
+        else if (th.forced) continue;
+      }
       if (conflict >= 0) {
         this.conflicts++; this.solver.work.cdclConflicts++;
+        if (this.solver.work.cdclProps > propsCap) return { status: 'unknown' };
+        if (isTheory) {
+          let maxLv = 0;
+          for (const l of this.clauses[conflict].lits) maxLv = Math.max(maxLv, this.level[varOf(l)]);
+          if (maxLv < this.decisionLevel) this.cancelUntil(maxLv);
+        }
         if (this.decisionLevel === 0) return { status: 'unsat0', coreCells: this.coreCellsFrom(conflict) };
         if (this.conflicts >= conflictBudget) return { status: 'unknown' };
         const { learnt, bt, lbd } = this.analyze(conflict);
@@ -783,16 +896,16 @@ PuzzleSolver.prototype.ensureCDCL = function () {
   for (let c = 0; c < this.N; c++) this.cdcl.polarity[c + 1] = this.belief(c) >= 0 ? 1 : 0;
   return this.cdcl;
 };
-// One BP+decimation+CDCL-repair attempt. Returns true if solved.
+// One BP+decimation+CDCL-repair attempt. budgets are absolute work caps.
+// Returns true if solved.
 PuzzleSolver.prototype.attempt = function (cfg, budgets) {
   if (!this.resetToBase()) return false;
   this.banned = new Uint8Array(this.N);
   if (this.isComplete()) { if (this.verifyGrid(this.grid)) { this.solution = Int8Array.from(this.grid); return true; } return false; }
-  const bpStart = this.work.bpOps;
   const bpDecimate = () => {
     this.bpNeedAll = true;
     for (let round = 0; round < 120; round++) {
-      const r = this.runBP(30, 0.005, 0.3, bpStart + budgets.bpOps);
+      const r = this.runBP(30, 0.005, 0.3, budgets.bpCap);
       if (r === 'contra') return;
       const comp = this.completionGrid();
       if (this.verifyGrid(comp)) { this.solution = comp; return; }
@@ -803,7 +916,7 @@ PuzzleSolver.prototype.attempt = function (cfg, budgets) {
         return;
       }
       if (newly === 0) return;
-      if (this.work.bpOps - bpStart > budgets.bpOps) return;
+      if (this.work.bpOps > budgets.bpCap || this.work.lineOps > budgets.lineCap) return;
     }
   };
   bpDecimate();
@@ -811,7 +924,7 @@ PuzzleSolver.prototype.attempt = function (cfg, budgets) {
   const cdcl = this.ensureCDCL();
   if (process.env.NONO_DEBUG) console.error(`  attempt thresh=${cfg.thresh} target=${cfg.target} fixed=${this.countFixed()}/${this.N} bpOps=${this.work.bpOps}`);
   for (let coreRound = 0; coreRound < 40; coreRound++) {
-    const res = cdcl.solve(this.cellUnits(true), budgets.conflicts);
+    const res = cdcl.solve(this.cellUnits(true), budgets.conflicts, budgets);
     if (process.env.NONO_DEBUG) console.error(`  cdcl round=${coreRound} status=${res.status} core=${res.coreCells ? res.coreCells.length : '-'} conflicts=${cdcl.conflicts} trail=${cdcl.trail.length} fixed=${this.countFixed()}`);
     if (res.status === 'sat') { if (this.verifyGrid(res.grid)) { this.solution = res.grid; return true; } break; }
     if (res.status === 'unknown') {
@@ -837,10 +950,10 @@ PuzzleSolver.prototype.attempt = function (cfg, budgets) {
   }
   return false;
 };
-PuzzleSolver.prototype.fullCDCL = function (conflictBudget) {
+PuzzleSolver.prototype.fullCDCL = function (conflictBudget, caps) {
   if (!this.resetToBase()) return false;
   const cdcl = this.ensureCDCL();
-  const res = cdcl.solve(this.cellUnits(false), conflictBudget);
+  const res = cdcl.solve(this.cellUnits(false), conflictBudget, caps);
   if (process.env.NONO_DEBUG) console.error(`  fullCDCL status=${res.status} core=${res.coreCells ? res.coreCells.length : '-'} conflicts=${cdcl.conflicts} trail=${cdcl.trail.length} cellsAssigned=${cdcl.cellsAssigned}`);
   if (res.status === 'sat' && this.verifyGrid(res.grid)) { this.solution = res.grid; return true; }
   return false;
@@ -895,6 +1008,7 @@ PuzzleSolver.prototype.localSearch = function (maxSteps) {
   }
   const computeLine = li => {
     const line = this.lines[li];
+    this.work.lineOps += line.auto.L * line.auto.S;
     lineCost[li] = lineMarginals(line.auto, this.lineVals(line, grid), this.scratch, marg0[li], marg1[li]);
   };
   let total = 0;
@@ -946,50 +1060,90 @@ PuzzleSolver.prototype.localSearch = function (maxSteps) {
   return false;
 };
 // ---------- driver ----------
-function solveOne(solver, pass) {
+function workUnits(solver) { return solver.work.bpOps + solver.work.lineOps + solver.work.cdclProps * 25; }
+function solveOne(solver, pass, shareUnits) {
   if (!solver.basePropagate()) { solver.bestGrid = solver.completionGrid(); return false; }
   if (solver.isComplete() && solver.verifyGrid(solver.grid)) { solver.solution = Int8Array.from(solver.grid); return true; }
   let iterCost = 0;
   for (const line of solver.lines) iterCost += 2 * line.auto.L * line.auto.S;
+  const w = solver.work;
   if (pass === 1) {
-    const budgets = { bpOps: iterCost * 700, conflicts: 60000 };
+    const budgets = {
+      bpCap: w.bpOps + iterCost * 300,
+      lineCap: w.lineOps + solver.N * 16000,
+      propsCap: w.cdclProps + 4000000,
+      conflicts: 35000,
+    };
     if (solver.attempt({ thresh: 6, topFrac: 0.03, target: 0.95 }, budgets)) return true;
-    solver.localSearch(3000);
+    solver.localSearch(2500);
     return !!solver.solution;
   }
-  const budgets = { bpOps: iterCost * 1600, conflicts: 200000 };
+  const startUnits = workUnits(solver);
+  const budgets = {
+    bpCap: w.bpOps + shareUnits * 0.40,
+    lineCap: w.lineOps + shareUnits * 0.50,
+    propsCap: w.cdclProps + shareUnits * 0.10 / 25,
+    conflicts: 150000,
+  };
   if (solver.attempt({ thresh: 9, topFrac: 0.01, target: 0.90 }, budgets)) return true;
-  if (solver.fullCDCL(220000)) return true;
-  if (solver.attempt({ thresh: 4, topFrac: 0.03, target: 0.97 }, budgets)) return true;
-  if (solver.localSearch(30000)) return true;
-  if (solver.fullCDCL(400000)) return true;
+  if (solver.fullCDCL(150000, budgets)) return true;
+  if (solver.attempt({ thresh: 4, topFrac: 0.04, target: 0.97 }, budgets)) return true;
+  if (solver.localSearch(20000)) return true;
+  if (workUnits(solver) - startUnits < shareUnits * 0.8 && solver.fullCDCL(250000, budgets)) return true;
   return !!solver.solution;
 }
+function writeOutput(id, solver) {
+  let grid = solver.solution;
+  if (!grid) {
+    grid = solver.bestGrid && solver.bestCost !== undefined && solver.bestCost <= solver.gridCost(solver.completionGrid())
+      ? solver.bestGrid : solver.completionGrid();
+  }
+  const rows = [];
+  for (let r = 0; r < solver.H; r++) {
+    let s = '';
+    for (let c = 0; c < solver.W; c++) s += grid[r * solver.W + c] === 1 ? '#' : '.';
+    rows.push(s);
+  }
+  mkdirSync(join(O, id), { recursive: true });
+  writeFileSync(join(O, id, 'solution.txt'), rows.join('\n') + '\n');
+}
 function main() {
+  const TOTAL_UNITS = 400000000;
   const ids = readdirSync(I).sort();
   const solvers = ids.map(id => {
     const p = parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
     return { id, solver: new PuzzleSolver(p) };
   });
-  const order = [...solvers].sort((a, b) => a.solver.N - b.solver.N);
-  for (const { solver } of order) { try { solveOne(solver, 1); } catch (e) { if (process.env.NONO_DEBUG) console.error('pass1 error', e); } }
-  for (const { solver } of order) if (!solver.solution) { try { solveOne(solver, 2); } catch (e) { if (process.env.NONO_DEBUG) console.error('pass2 error', e); } }
+  // valid-format fallbacks on disk before any heavy work
   for (const { id, solver } of solvers) {
-    let grid = solver.solution;
-    if (!grid) {
-      grid = solver.bestGrid && solver.bestCost !== undefined && solver.bestCost <= solver.gridCost(solver.completionGrid())
-        ? solver.bestGrid : solver.completionGrid();
-    }
-    const rows = [];
-    for (let r = 0; r < solver.H; r++) {
-      let s = '';
-      for (let c = 0; c < solver.W; c++) s += grid[r * solver.W + c] === 1 ? '#' : '.';
-      rows.push(s);
-    }
-    mkdirSync(join(O, id), { recursive: true });
-    writeFileSync(join(O, id, 'solution.txt'), rows.join('\n') + '\n');
+    try { solver.basePropagate(); } catch (e) { /* fall through to empty completion */ }
+    if (solver.isComplete() && solver.verifyGrid(solver.grid)) solver.solution = Int8Array.from(solver.grid);
+    writeOutput(id, solver);
+  }
+  const order = [...solvers].sort((a, b) => a.solver.N - b.solver.N);
+  for (const { id, solver } of order) {
+    try { solveOne(solver, 1, 0); } catch (e) { if (process.env.NONO_DEBUG) console.error('pass1 error', e); }
+    writeOutput(id, solver);
+  }
+  let unsolved = order.filter(({ solver }) => !solver.solution);
+  while (unsolved.length > 0) {
+    const consumed = solvers.reduce((a, { solver }) => a + workUnits(solver), 0);
+    const remaining = TOTAL_UNITS - consumed;
+    if (remaining <= 0) break;
+    const { id, solver } = unsolved[0];
+    const share = remaining / unsolved.length;
+    try { solveOne(solver, 2, share); } catch (e) { if (process.env.NONO_DEBUG) console.error('pass2 error', e); }
+    writeOutput(id, solver);
+    unsolved = order.filter(({ solver: s }) => !s.solution);
+    // each unsolved puzzle gets one pass-2 share; stop when all have had one
+    if (unsolved.length > 0 && unsolved.every(({ solver: s }) => s.pass2Done)) break;
+    solver.pass2Done = true;
+    unsolved = order.filter(({ solver: s }) => !s.solution && !s.pass2Done);
+  }
+  for (const { id, solver } of solvers) {
+    writeOutput(id, solver);
     if (process.env.NONO_DEBUG) {
-      console.error(`${id} ${solver.W}x${solver.H} solved=${!!solver.solution} bpOps=${solver.work.bpOps} lineOps=${solver.work.lineOps} cdclConflicts=${solver.work.cdclConflicts} cdclProps=${solver.work.cdclProps} cost=${solver.gridCost(grid)}`);
+      console.error(`${id} ${solver.W}x${solver.H} solved=${!!solver.solution} bpOps=${solver.work.bpOps} lineOps=${solver.work.lineOps} cdclConflicts=${solver.work.cdclConflicts} cdclProps=${solver.work.cdclProps} units=${workUnits(solver)}`);
     }
   }
 }
