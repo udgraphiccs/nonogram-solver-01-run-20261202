@@ -369,7 +369,7 @@ PuzzleSolver.prototype.decimateRound = function (thresh, topFrac) {
   unfixed.sort((a, b) => (Math.abs(this.belief(b)) - Math.abs(this.belief(a))) || (a - b));
   const topN = Math.max(1, Math.ceil(unfixed.length * topFrac));
   const batch = [];
-  for (let rank = 0; rank < unfixed.length; rank++) {
+  for (let rank = 0; rank < unfixed.length && batch.length < 200; rank++) {
     const c = unfixed[rank];
     if (Math.abs(this.belief(c)) <= thresh && rank >= topN) break;
     batch.push(c);
@@ -385,6 +385,10 @@ PuzzleSolver.prototype.decimateRound = function (thresh, topFrac) {
     return seed;
   };
   const snap = this.snapshot();
+  // fast path: whole batch + one propagation
+  for (const c of batch) { this.grid[c] = this.belief(c) >= 0 ? 1 : 0; this.kind[c] = 2; }
+  if (this.propagate(seedOf(batch))) { this.bpNeedAll = true; return batch.length; }
+  this.restore(snap);
   const lineOk = li => {
     const line = this.lines[li];
     this.work.lineOps += line.auto.reachWork;
@@ -955,7 +959,7 @@ PuzzleSolver.prototype.attempt = function (cfg, budgets) {
         return;
       }
       if (newly === 0) return;
-      if (this.work.bpOps > budgets.bpCap || this.work.lineOps > budgets.lineCap) return;
+      if (this.work.bpOps > budgets.bpCap || this.work.lineOps > budgets.lineCap - this.N * 8000) return;
     }
   };
   bpDecimate();
