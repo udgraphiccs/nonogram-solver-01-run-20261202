@@ -1012,9 +1012,9 @@ PuzzleSolver.prototype.attempt = function (cfg, budgets) {
   if (!this.resetToBase()) return false;
   this.banned = new Uint8Array(this.N);
   if (this.isComplete()) { if (this.verifyGrid(this.grid)) { this.solution = Int8Array.from(this.grid); return true; } return false; }
-  const bpDecimate = () => {
+  const bpDecimate = (roundLimit = 120) => {
     this.bpNeedAll = true;
-    for (let round = 0; round < 120; round++) {
+    for (let round = 0; round < roundLimit; round++) {
       const r = this.runBP(25, 0.005, 0.3, budgets.bpCap);
       if (r === 'contra') return;
       const comp = this.completionGrid();
@@ -1050,7 +1050,10 @@ PuzzleSolver.prototype.attempt = function (cfg, budgets) {
     if (res.status !== 'unsat0') break;
     if (res.coreCells.length > 0) {
       let core = res.coreCells;
-      if (core.length > 80) core = core.slice().sort((a, b) => Math.abs(this.belief(a)) - Math.abs(this.belief(b))).slice(0, Math.ceil(core.length * 0.3));
+      if (core.length > 80) {
+        const frac = coreRound === 0 ? 0.3 : coreRound === 1 ? 0.6 : 1.0;
+        core = core.slice().sort((a, b) => Math.abs(this.belief(a)) - Math.abs(this.belief(b))).slice(0, Math.ceil(core.length * frac));
+      }
       this.unfixCells(core);
     }
     else if (this.unfixLowest(0.05) === 0) break;
@@ -1059,7 +1062,7 @@ PuzzleSolver.prototype.attempt = function (cfg, budgets) {
     while (!ok && guard++ < 8) { if (this.unfixLowest(0.1) === 0) break; ok = this.recomputeDerived(); }
     if (!ok) break;
     if (this.isComplete() && this.verifyGrid(this.grid)) { this.solution = Int8Array.from(this.grid); return true; }
-    bpDecimate();
+    bpDecimate(10);
     if (this.solution) return true;
     for (let c = 0; c < this.N; c++) cdcl.polarity[c + 1] = this.belief(c) >= 0 ? 1 : 0;
   }
