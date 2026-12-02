@@ -1076,9 +1076,9 @@ function solveOne(solver, pass, shareUnits) {
   const w = solver.work;
   if (pass === 1) {
     const budgets = {
-      bpCap: w.bpOps + iterCost * 350,
-      lineCap: w.lineOps + solver.N * 22000,
-      propsCap: w.cdclProps + 4000000,
+      bpCap: w.bpOps + Math.min(iterCost * 350, shareUnits * 0.5),
+      lineCap: w.lineOps + Math.min(solver.N * 22000, shareUnits * 0.35),
+      propsCap: w.cdclProps + Math.min(4000000, shareUnits * 0.15 / 25),
       conflicts: 35000,
     };
     if (solver.attempt({ thresh: 6, topFrac: 0.03, target: 0.95 }, budgets)) return true;
@@ -1115,7 +1115,7 @@ function writeOutput(id, solver) {
   writeFileSync(join(O, id, 'solution.txt'), rows.join('\n') + '\n');
 }
 function main() {
-  const TOTAL_UNITS = 400000000;
+  const TOTAL_UNITS = 360000000;
   const ids = readdirSync(I).sort();
   const solvers = ids.map(id => {
     const p = parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
@@ -1128,8 +1128,11 @@ function main() {
     writeOutput(id, solver);
   }
   const order = [...solvers].sort((a, b) => a.solver.N - b.solver.N);
-  for (const { id, solver } of order) {
-    try { solveOne(solver, 1, 0); } catch (e) { if (process.env.NONO_DEBUG) console.error('pass1 error', e); }
+  for (let oi = 0; oi < order.length; oi++) {
+    const { id, solver } = order[oi];
+    const consumed = solvers.reduce((a, { solver: s }) => a + workUnits(s), 0);
+    const share = Math.max(2000000, (TOTAL_UNITS - consumed) / (order.length - oi) * 1.8);
+    try { solveOne(solver, 1, share); } catch (e) { if (process.env.NONO_DEBUG) console.error('pass1 error', e); }
     writeOutput(id, solver);
   }
   let unsolved = order.filter(({ solver }) => !solver.solution);
