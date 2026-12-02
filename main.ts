@@ -540,6 +540,8 @@ class CDCL {
     this.dirtyInQ = new Uint8Array(this.solver.lines.length).fill(1);
     this.dirtyQ = this.solver.lines.map((_, i) => i);
     this.dirtyQh = 0;
+    this.lineUnknown = new Int32Array(this.solver.lines.length);
+    for (let li = 0; li < this.solver.lines.length; li++) this.lineUnknown[li] = this.solver.lines[li].cells.length;
     this.trail = []; this.trailLim = []; this.qhead = 0;
     this.decisionLevel = 0; this.cellsAssigned = 0; this.conflicts = 0; this.restarts = 0;
     this.heap = []; this.heapPos.fill(-1);
@@ -554,7 +556,12 @@ class CDCL {
     this.level[v] = this.decisionLevel;
     this.reason[v] = reason;
     this.trail.push(l);
-    if (v <= this.solver.N) { this.cellsAssigned++; this.markDirtyCell(v - 1); }
+    if (v <= this.solver.N) {
+      this.cellsAssigned++; this.markDirtyCell(v - 1);
+      const c = v - 1;
+      this.lineUnknown[(c / this.solver.W) | 0]--;
+      this.lineUnknown[this.solver.H + (c % this.solver.W)]--;
+    }
     return true;
   }
   markDirtyCell(c) {
@@ -617,7 +624,12 @@ class CDCL {
       const v = varOf(this.trail[i]);
       this.polarity[v] = this.assign[v];
       this.assign[v] = -1; this.reason[v] = -1;
-      if (v <= this.solver.N) { this.cellsAssigned--; this.markDirtyCell(v - 1); this.heapInsert(v); }
+      if (v <= this.solver.N) {
+        this.cellsAssigned--; this.markDirtyCell(v - 1); this.heapInsert(v);
+        const c = v - 1;
+        this.lineUnknown[(c / this.solver.W) | 0]++;
+        this.lineUnknown[this.solver.H + (c % this.solver.W)]++;
+      }
     }
     this.trail.length = target;
     this.trailLim.length = lvl;
@@ -715,6 +727,7 @@ class CDCL {
       if (!this.dirtyInQ[li]) continue;
       this.dirtyInQ[li] = 0;
       if (solver.work.lineOps > lineCap) return { budget: true };
+      if (this.decisionLevel > 0 && this.lineUnknown[li] > 28) continue; // sparse lines rarely force; rechecked when denser
       const line = solver.lines[li], auto = line.auto, cells = line.cells;
       const vals = scratch.vals;
       const assigned = [];
@@ -824,8 +837,29 @@ class CDCL {
           if (this.trail.length === this.nVars) return { status: 'unsat0', coreCells: [] }; // should not happen
         }
         if (this.trail.length === this.nVars) return { status: 'sat', grid: this.extractGrid() };
+        // decision: cell in a most-constrained line, by VSIDS activity + BP belief
         let v = 0;
-        while (this.heap.length) { const cand = this.heapPopMax(); if (this.assign[cand] < 0) { v = cand; break; } }
+        {
+          let minU = Infinity;
+          for (let li = 0; li < this.lineUnknown.length; li++) {
+            const u = this.lineUnknown[li];
+            if (u > 0 && u < minU) minU = u;
+          }
+          let bestScore = -Infinity;
+          if (minU !== Infinity) {
+            for (let li = 0; li < this.lineUnknown.length; li++) {
+              if (this.lineUnknown[li] === 0 || this.lineUnknown[li] > minU + 2) continue;
+              for (const c of this.solver.lines[li].cells) {
+                if (this.assign[c + 1] >= 0) continue;
+                const score = this.activity[c + 1] + Math.abs(this.solver.belief(c)) * 0.05;
+                if (score > bestScore) { bestScore = score; v = c + 1; }
+              }
+            }
+          }
+          if (v === 0) {
+            while (this.heap.length) { const cand = this.heapPopMax(); if (this.assign[cand] < 0) { v = cand; break; } }
+          }
+        }
         if (v === 0) return { status: 'sat', grid: this.extractGrid() };
         this.trailLim.push(this.trail.length);
         this.decisionLevel++;
@@ -912,6 +946,7 @@ PuzzleSolver.prototype.attempt = function (cfg, budgets) {
   const cdcl = this.ensureCDCL();
   if (process.env.NONO_DEBUG) console.error(`  attempt thresh=${cfg.thresh} target=${cfg.target} fixed=${this.countFixed()}/${this.N} bpOps=${this.work.bpOps}`);
   for (let coreRound = 0; coreRound < 40; coreRound++) {
+    if (this.work.lineOps > budgets.lineCap || this.work.bpOps > budgets.bpCap) break;
     const res = cdcl.solve(this.cellUnits(true), budgets.conflicts, budgets);
     if (process.env.NONO_DEBUG) console.error(`  cdcl round=${coreRound} status=${res.status} core=${res.coreCells ? res.coreCells.length : '-'} conflicts=${cdcl.conflicts} trail=${cdcl.trail.length} fixed=${this.countFixed()}`);
     if (res.status === 'sat') { if (this.verifyGrid(res.grid)) { this.solution = res.grid; return true; } break; }
@@ -1064,7 +1099,7 @@ function solveOne(solver, pass, shareUnits) {
   if (pass === 1) {
     const budgets = {
       bpCap: w.bpOps + Math.min(iterCost * 350, shareUnits * 0.5),
-      lineCap: w.lineOps + Math.min(solver.N * 22000, shareUnits * 0.35),
+      lineCap: w.lineOps + Math.min(solver.N * 45000, shareUnits * 0.35),
       propsCap: w.cdclProps + Math.min(4000000, shareUnits * 0.15 / 25),
       conflicts: 35000,
     };
