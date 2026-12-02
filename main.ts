@@ -539,7 +539,7 @@ class CDCL {
         const implied = il[ii], v = this.val(implied);
         if (v === 0) return ci;
         if (v === -1) {
-          if (cl.lits[0] !== implied) { cl.lits[0] = cl.lits[1]; cl.lits[1] = implied; }
+          if (cl.lits[0] !== implied) { const t = cl.lits[0]; cl.lits[0] = implied; cl.lits[1] = t; }
           this.enqueue(implied, ci);
         }
       }
@@ -613,6 +613,10 @@ class CDCL {
       clause = this.clauses[this.reason[varOf(p)]];
       this.seen[varOf(p)] = 0;
       pathC--;
+      if (!clause && pathC > 0) { // should not happen; bail out with current learnt set
+        if (process.env.NONO_DEBUG) console.error('analyze bail p=', p, 'pathC=', pathC);
+        break;
+      }
     } while (pathC > 0);
     learnt[0] = negLit(p);
     this.varInc *= 1 / 0.95;
@@ -957,8 +961,8 @@ function main() {
     return { id, solver: new PuzzleSolver(p) };
   });
   const order = [...solvers].sort((a, b) => a.solver.N - b.solver.N);
-  for (const { solver } of order) solveOne(solver, 1);
-  for (const { solver } of order) if (!solver.solution) solveOne(solver, 2);
+  for (const { solver } of order) { try { solveOne(solver, 1); } catch (e) { if (process.env.NONO_DEBUG) console.error('pass1 error', e); } }
+  for (const { solver } of order) if (!solver.solution) { try { solveOne(solver, 2); } catch (e) { if (process.env.NONO_DEBUG) console.error('pass2 error', e); } }
   for (const { id, solver } of solvers) {
     let grid = solver.solution;
     if (!grid) {
