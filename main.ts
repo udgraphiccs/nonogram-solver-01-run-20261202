@@ -315,21 +315,33 @@ PuzzleSolver.prototype.bpFactor = function (line, damping) {
     mine[c] = nv;
     const ch = Math.abs(nv - old);
     if (ch > maxChange) maxChange = ch;
+    if (ch > 0.002 && this.bpInQ) {
+      const cross = line.isRow ? this.H + (c % this.W) : ((c / this.W) | 0);
+      if (!this.bpInQ[cross]) { this.bpInQ[cross] = 1; this.bpQueue.push(cross); }
+    }
   }
   return maxChange;
 };
-// Run BP iterations until convergence or budget. Returns 'ok' | 'contra' | 'budget'.
+// Residual BP: process dirty lines until the queue drains or budget hits.
 PuzzleSolver.prototype.runBP = function (maxIter, tol, damping, bpBudget) {
-  for (let it = 0; it < maxIter; it++) {
-    let maxChange = 0;
-    for (const line of this.lines) {
-      const ch = this.bpFactor(line, damping);
-      if (ch < 0) return 'contra';
-      if (ch > maxChange) maxChange = ch;
-    }
-    if (this.work.bpOps > bpBudget) return 'budget';
-    if (maxChange < tol) return 'ok';
+  const nLines = this.lines.length;
+  if (!this.bpInQ) { this.bpInQ = new Uint8Array(nLines); this.bpQueue = []; this.bpQh = 0; this.bpNeedAll = true; }
+  if (this.bpNeedAll) {
+    for (let li = 0; li < nLines; li++) if (!this.bpInQ[li]) { this.bpInQ[li] = 1; this.bpQueue.push(li); }
+    this.bpNeedAll = false;
   }
+  const cap = maxIter * nLines;
+  let updates = 0;
+  while (this.bpQh < this.bpQueue.length) {
+    const li = this.bpQueue[this.bpQh++];
+    this.bpInQ[li] = 0;
+    const ch = this.bpFactor(this.lines[li], damping);
+    if (ch < 0) return 'contra';
+    updates++;
+    if (updates >= cap) break;
+    if (this.work.bpOps > bpBudget) return 'budget';
+  }
+  if (this.bpQh >= this.bpQueue.length) { this.bpQueue = []; this.bpQh = 0; }
   return 'ok';
 };
 PuzzleSolver.prototype.belief = function (c) { return this.rowMsg[c] + this.colMsg[c]; };
@@ -365,6 +377,7 @@ PuzzleSolver.prototype.decimateRound = function (thresh, topFrac) {
     if (this.propagate([(c / this.W) | 0, this.H + (c % this.W)])) { newly++; continue; }
     this.restore(snap); // both contradict: earlier fixings suspect; leave for CDCL core expansion
   }
+  this.bpNeedAll = true;
   return newly;
 };
 
@@ -394,23 +407,26 @@ function buildEncoding(solver) {
     }
     const q = [], p = [];
     for (let j = 0; j < k; j++) {
-      q.push([]); for (let s = 0; s <= L + 1; s++) q[j].push(newVar({ type: 'q', line: line.isRow ? 'r' + line.idx : 'c' + line.idx, j, s }));
+      q.push(new Map());
+      for (let s = sMin[j]; s <= sMax[j] + 1; s++) q[j].set(s, newVar({ type: 'q', line: line.isRow ? 'r' + line.idx : 'c' + line.idx, j, s }));
       p.push(new Map());
       for (let s = sMin[j]; s <= sMax[j]; s++) p[j].set(s, newVar({ type: 'p', line: line.isRow ? 'r' + line.idx : 'c' + line.idx, j, s }));
     }
     for (let j = 0; j < k; j++) {
-      for (let s = 0; s <= L; s++) addClause([litOf(q[j][s + 1], true), litOf(q[j][s], false)]);
-      units.push(litOf(q[j][sMin[j]], false));
-      units.push(litOf(q[j][sMax[j] + 1], true));
-      if (j < k - 1) for (let s = 0; s <= L + 1; s++) {
-        const t = Math.min(s + clue[j] + 1, L + 1);
-        addClause([litOf(q[j][s], true), litOf(q[j + 1][t], false)]);
+      for (let s = sMin[j]; s <= sMax[j]; s++) addClause([litOf(q[j].get(s + 1), true), litOf(q[j].get(s), false)]);
+      units.push(litOf(q[j].get(sMin[j]), false));
+      units.push(litOf(q[j].get(sMax[j] + 1), true));
+      if (j < k - 1) for (let s = sMin[j]; s <= sMax[j] + 1; s++) {
+        const t = s + clue[j] + 1;
+        if (t <= sMin[j + 1]) continue; // q[j+1][t] is constantly true
+        if (t > sMax[j + 1] + 1) { units.push(litOf(q[j].get(s), true)); continue; }
+        addClause([litOf(q[j].get(s), true), litOf(q[j + 1].get(t), false)]);
       }
       for (let s = sMin[j]; s <= sMax[j]; s++) {
         const pv = p[j].get(s);
-        addClause([litOf(pv, true), litOf(q[j][s], false)]);
-        addClause([litOf(pv, true), litOf(q[j][s + 1], true)]);
-        addClause([litOf(q[j][s], true), litOf(q[j][s + 1], false), litOf(pv, false)]);
+        addClause([litOf(pv, true), litOf(q[j].get(s), false)]);
+        addClause([litOf(pv, true), litOf(q[j].get(s + 1), true)]);
+        addClause([litOf(q[j].get(s), true), litOf(q[j].get(s + 1), false), litOf(pv, false)]);
         for (let t = 0; t < clue[j]; t++) addClause([litOf(pv, true), cellLit(cells[s + t], false)]);
         if (s > 0) addClause([litOf(pv, true), cellLit(cells[s - 1], true)]);
         if (s + clue[j] < L) addClause([litOf(pv, true), cellLit(cells[s + clue[j]], true)]);
@@ -450,6 +466,16 @@ class CDCL {
     this.trail = []; this.trailLim = []; this.qhead = 0;
     this.decisionLevel = 0; this.cellsAssigned = 0;
     this.conflicts = 0; this.restarts = 0;
+    this.implLit = Array.from({ length: 2 * (this.nVars + 1) }, () => []);
+    this.implCi = Array.from({ length: 2 * (this.nVars + 1) }, () => []);
+    for (let ci = 0; ci < this.origCount; ci++) {
+      const lits = this.clauses[ci].lits;
+      if (lits.length === 2) {
+        this.implLit[negLit(lits[0])].push(lits[1]); this.implCi[negLit(lits[0])].push(ci);
+        this.implLit[negLit(lits[1])].push(lits[0]); this.implCi[negLit(lits[1])].push(ci);
+      }
+    }
+    this.implAdds = [];
     this.reset();
   }
   val(l) { const a = this.assign[varOf(l)]; return a < 0 ? -1 : (((a === 1) !== ((l & 1) === 1)) ? 1 : 0); }
@@ -478,10 +504,12 @@ class CDCL {
   reset() {
     this.clauses.length = this.origCount;
     for (let i = 0; i < this.origCount; i++) this.clauses[i].deleted = false;
+    for (const lit of this.implAdds) { this.implLit[lit].pop(); this.implCi[lit].pop(); }
+    this.implAdds = [];
     this.watch = Array.from({ length: 2 * (this.nVars + 1) }, () => []);
     for (let ci = 0; ci < this.origCount; ci++) {
       const lits = this.clauses[ci].lits;
-      this.watch[lits[0]].push(ci); this.watch[lits[1]].push(ci);
+      if (lits.length >= 3) { this.watch[lits[0]].push(ci); this.watch[lits[1]].push(ci); }
     }
     this.assign.fill(-1); this.reason.fill(-1); this.level.fill(0); this.seen.fill(0);
     this.trail = []; this.trailLim = []; this.qhead = 0;
@@ -504,6 +532,17 @@ class CDCL {
     while (this.qhead < this.trail.length) {
       const p = this.trail[this.qhead++];
       const falseLit = negLit(p);
+      const il = this.implLit[falseLit], ic = this.implCi[falseLit];
+      for (let ii = 0; ii < il.length; ii++) {
+        const ci = ic[ii], cl = this.clauses[ci];
+        if (cl.deleted) continue;
+        const implied = il[ii], v = this.val(implied);
+        if (v === 0) return ci;
+        if (v === -1) {
+          if (cl.lits[0] !== implied) { cl.lits[0] = cl.lits[1]; cl.lits[1] = implied; }
+          this.enqueue(implied, ci);
+        }
+      }
       const ws = this.watch[falseLit];
       let i = 0, j = 0;
       let conflict = -1;
@@ -586,14 +625,17 @@ class CDCL {
   addLearnt(lits, lbd) {
     const ci = this.clauses.length;
     this.clauses.push({ lits: Int32Array.from(lits), learnt: true, lbd, deleted: false });
-    if (lits.length >= 2) { this.watch[lits[0]].push(ci); this.watch[lits[1]].push(ci); }
+    if (lits.length === 2) {
+      this.implLit[negLit(lits[0])].push(lits[1]); this.implCi[negLit(lits[0])].push(ci); this.implAdds.push(negLit(lits[0]));
+      this.implLit[negLit(lits[1])].push(lits[0]); this.implCi[negLit(lits[1])].push(ci); this.implAdds.push(negLit(lits[1]));
+    } else if (lits.length >= 3) { this.watch[lits[0]].push(ci); this.watch[lits[1]].push(ci); }
     return ci;
   }
   reduceDB() {
     const learntIdx = [];
     for (let ci = this.origCount; ci < this.clauses.length; ci++) {
       const cl = this.clauses[ci];
-      if (cl.deleted) continue;
+      if (cl.deleted || cl.lits.length === 2) continue;
       const v0 = varOf(cl.lits[0]);
       const locked = this.reason[v0] === ci && this.val(cl.lits[0]) === 1;
       if (!locked) learntIdx.push(ci);
@@ -733,6 +775,7 @@ PuzzleSolver.prototype.attempt = function (cfg, budgets) {
   if (this.isComplete()) { if (this.verifyGrid(this.grid)) { this.solution = Int8Array.from(this.grid); return true; } return false; }
   const bpStart = this.work.bpOps;
   const bpDecimate = () => {
+    this.bpNeedAll = true;
     for (let round = 0; round < 120; round++) {
       const r = this.runBP(30, 0.005, 0.3, bpStart + budgets.bpOps);
       if (r === 'contra') return;
