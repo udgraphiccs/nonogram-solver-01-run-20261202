@@ -742,13 +742,14 @@ class CDCL {
   // {budget:true} if the line-work cap is hit, else {}.
   theoryCheck(lineCap) {
     const solver = this.solver, scratch = solver.scratch;
-    let forcedAny = false;
+    let forcedAny = false, processed = 0;
     while (this.dirtyQh < this.dirtyQ.length) {
       const li = this.dirtyQ[this.dirtyQh++];
       if (!this.dirtyInQ[li]) continue;
       this.dirtyInQ[li] = 0;
+      if (++processed > 80 && forcedAny) return { forced: true };
       if (solver.work.lineOps > lineCap) return { budget: true };
-      if (this.decisionLevel > 0 && this.lineUnknown[li] > 28) continue; // sparse lines rarely force; rechecked when denser
+      if (this.decisionLevel > 0 && this.lineUnknown[li] > 20) continue; // sparse lines rarely force; rechecked when denser
       const line = solver.lines[li], auto = line.auto, cells = line.cells;
       const vals = scratch.vals;
       const assigned = [];
@@ -948,7 +949,7 @@ PuzzleSolver.prototype.attempt = function (cfg, budgets) {
   const bpDecimate = () => {
     this.bpNeedAll = true;
     for (let round = 0; round < 120; round++) {
-      const r = this.runBP(10, 0.005, 0.3, budgets.bpCap);
+      const r = this.runBP(25, 0.005, 0.3, budgets.bpCap);
       if (r === 'contra') return;
       const comp = this.completionGrid();
       if (this.verifyGrid(comp)) { this.solution = comp; return; }
@@ -1118,14 +1119,43 @@ function solveOne(solver, pass, shareUnits) {
   for (const line of solver.lines) iterCost += line.auto.reachWork;
   const w = solver.work;
   if (pass === 1) {
-    const budgets = {
-      bpCap: w.bpOps + Math.min(iterCost * 350, shareUnits * 0.5),
-      lineCap: w.lineOps + Math.min(solver.N * 45000, shareUnits * 0.35),
-      propsCap: w.cdclProps + Math.min(4000000, shareUnits * 0.15 / 25),
+    const bpAll = Math.min(iterCost * 350, shareUnits * 0.5);
+    const lineAll = Math.min(solver.N * 45000, shareUnits * 0.35);
+    const propsAll = Math.min(4000000, shareUnits * 0.15 / 25);
+    const budgetsA = {
+      bpCap: w.bpOps + bpAll * 0.55,
+      lineCap: w.lineOps + lineAll * 0.55,
+      propsCap: w.cdclProps + propsAll * 0.55,
       conflicts: 35000,
     };
-    if (solver.attempt({ thresh: 6, topFrac: 0.05, target: 0.95 }, budgets)) return true;
+    if (solver.attempt({ thresh: 6, topFrac: 0.05, target: 0.95 }, budgetsA)) return true;
+    const budgetsB = {
+      bpCap: w.bpOps + bpAll,
+      lineCap: w.lineOps + lineAll,
+      propsCap: w.cdclProps + propsAll,
+      conflicts: 60000,
+    };
+    if (solver.attempt({ thresh: 9, topFrac: 0.02, target: 0.90 }, budgetsB)) return true;
     solver.localSearch(2500, w.lineOps + solver.N * 4000);
+    return !!solver.solution;
+  }
+  if (pass >= 3) {
+    const budgets = {
+      bpCap: w.bpOps + shareUnits * 0.40,
+      lineCap: w.lineOps + shareUnits * 0.50,
+      propsCap: w.cdclProps + shareUnits * 0.10 / 25,
+      conflicts: 250000,
+    };
+    const round = solver.passRound || 0;
+    solver.passRound = round + 1;
+    const cfgs = [
+      { thresh: 12, topFrac: 0.01, target: 0.85 },
+      { thresh: 3, topFrac: 0.06, target: 0.98 },
+      { thresh: 7, topFrac: 0.02, target: 0.93 },
+    ];
+    if (solver.attempt(cfgs[round % cfgs.length], budgets)) return true;
+    if (solver.fullCDCL(250000, budgets)) return true;
+    if (solver.localSearch(30000, budgets.lineCap)) return true;
     return !!solver.solution;
   }
   const startUnits = workUnits(solver);
@@ -1158,7 +1188,7 @@ function writeOutput(id, solver) {
   writeFileSync(join(O, id, 'solution.txt'), rows.join('\n') + '\n');
 }
 function main() {
-  const TOTAL_UNITS = 360000000;
+  const TOTAL_UNITS = 550000000;
   const ids = readdirSync(I).sort();
   const solvers = ids.map(id => {
     const p = parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
@@ -1178,20 +1208,26 @@ function main() {
     try { solveOne(solver, 1, share); } catch (e) { if (process.env.NONO_DEBUG) console.error('pass1 error', e); }
     writeOutput(id, solver);
   }
-  let unsolved = order.filter(({ solver }) => !solver.solution);
-  while (unsolved.length > 0) {
+  // pass 2, then pass 3+ rounds until the global budget is exhausted
+  for (let pass = 2; ; pass++) {
+    const unsolved = order.filter(({ solver }) => !solver.solution);
+    if (unsolved.length === 0) break;
     const consumed = solvers.reduce((a, { solver }) => a + workUnits(solver), 0);
     const remaining = TOTAL_UNITS - consumed;
     if (remaining <= 0) break;
-    const { id, solver } = unsolved[0];
-    const share = remaining / unsolved.length;
-    try { solveOne(solver, 2, share); } catch (e) { if (process.env.NONO_DEBUG) console.error('pass2 error', e); }
-    writeOutput(id, solver);
-    unsolved = order.filter(({ solver: s }) => !s.solution);
-    // each unsolved puzzle gets one pass-2 share; stop when all have had one
-    if (unsolved.length > 0 && unsolved.every(({ solver: s }) => s.pass2Done)) break;
-    solver.pass2Done = true;
-    unsolved = order.filter(({ solver: s }) => !s.solution && !s.pass2Done);
+    let progressed = false;
+    for (const { id, solver } of unsolved) {
+      const consumedNow = solvers.reduce((a, { solver: s }) => a + workUnits(s), 0);
+      const remNow = TOTAL_UNITS - consumedNow;
+      if (remNow <= 0) break;
+      const stillUnsolved = order.filter(({ solver: s }) => !s.solution).length;
+      const share = remNow / Math.max(1, stillUnsolved);
+      const before = workUnits(solver);
+      try { solveOne(solver, pass, share); } catch (e) { if (process.env.NONO_DEBUG) console.error('pass error', e); }
+      writeOutput(id, solver);
+      if (workUnits(solver) > before) progressed = true;
+    }
+    if (!progressed) break;
   }
   for (const { id, solver } of solvers) {
     writeOutput(id, solver);
