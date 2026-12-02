@@ -83,25 +83,25 @@ function buildAutomaton(clue, L) {
 // vals: Int8Array length L (-1 unknown, 0, 1). Returns ok; can0/can1 in scratch.
 function linePossible(auto, vals, scratch) {
   const { L, S, t0, t1, accept, start, reachF, reachB, reachBFlag } = auto;
-  const fwd = scratch.fwd, bwd = scratch.bwd;
-  for (let i = 0; i <= L; i++) { for (const s of reachF[i]) fwd[i * S + s] = 0; for (const s of reachB[i]) bwd[i * S + s] = 0; }
-  fwd[start] = 1;
+  const fwd = scratch.fwd, bwd = scratch.bwd, fwdS = scratch.fwdS, bwdS = scratch.bwdS;
+  const id = ++scratch.callId;
+  fwd[start] = 1; fwdS[start] = id;
   for (let i = 0; i < L; i++) {
     const v = vals[i], base = i * S, nb = (i + 1) * S;
     for (const s of reachF[i]) {
-      if (!fwd[base + s]) continue;
-      if (v !== 1 && t0[s] >= 0) fwd[nb + t0[s]] = 1;
-      if (v !== 0 && t1[s] >= 0) fwd[nb + t1[s]] = 1;
+      if (fwdS[base + s] !== id || !fwd[base + s]) continue;
+      if (v !== 1 && t0[s] >= 0) { fwd[nb + t0[s]] = 1; fwdS[nb + t0[s]] = id; }
+      if (v !== 0 && t1[s] >= 0) { fwd[nb + t1[s]] = 1; fwdS[nb + t1[s]] = id; }
     }
   }
-  for (const s of reachB[L]) bwd[L * S + s] = 1;
+  for (const s of reachB[L]) { bwd[L * S + s] = 1; bwdS[L * S + s] = id; }
   for (let i = L - 1; i >= 0; i--) {
     const v = vals[i], base = i * S, nb = (i + 1) * S;
     for (const s of reachB[i]) {
       let ok = 0;
-      if (v !== 1 && t0[s] >= 0 && reachBFlag[i + 1][t0[s]] && bwd[nb + t0[s]]) ok = 1;
-      if (!ok && v !== 0 && t1[s] >= 0 && reachBFlag[i + 1][t1[s]] && bwd[nb + t1[s]]) ok = 1;
-      bwd[base + s] = ok;
+      if (v !== 1 && t0[s] >= 0 && reachBFlag[i + 1][t0[s]] && bwdS[nb + t0[s]] === id && bwd[nb + t0[s]]) ok = 1;
+      if (!ok && v !== 0 && t1[s] >= 0 && reachBFlag[i + 1][t1[s]] && bwdS[nb + t1[s]] === id && bwd[nb + t1[s]]) ok = 1;
+      bwd[base + s] = ok; bwdS[base + s] = id;
     }
   }
   const can0 = scratch.can0, can1 = scratch.can1;
@@ -110,9 +110,9 @@ function linePossible(auto, vals, scratch) {
     const base = i * S, nb = (i + 1) * S;
     let c0 = 0, c1 = 0;
     for (const s of reachF[i]) {
-      if (!fwd[base + s]) continue;
-      if (t0[s] >= 0 && reachBFlag[i + 1][t0[s]] && bwd[nb + t0[s]]) c0 = 1;
-      if (t1[s] >= 0 && reachBFlag[i + 1][t1[s]] && bwd[nb + t1[s]]) c1 = 1;
+      if (fwdS[base + s] !== id || !fwd[base + s]) continue;
+      if (t0[s] >= 0 && reachBFlag[i + 1][t0[s]] && bwdS[nb + t0[s]] === id && bwd[nb + t0[s]]) c0 = 1;
+      if (t1[s] >= 0 && reachBFlag[i + 1][t1[s]] && bwdS[nb + t1[s]] === id && bwd[nb + t1[s]]) c1 = 1;
     }
     if (vals[i] === 0) c1 = 0;
     if (vals[i] === 1) c0 = 0;
@@ -120,7 +120,7 @@ function linePossible(auto, vals, scratch) {
     if (!c0 && !c1) ok = false;
   }
   if (ok) {
-    let any = 0; for (const s of reachB[L]) if (fwd[L * S + s]) any = 1;
+    let any = 0; for (const s of reachB[L]) if (fwdS[L * S + s] === id && fwd[L * S + s]) any = 1;
     if (!any) ok = false;
   }
   return ok;
@@ -148,6 +148,9 @@ function lineMinFlips(auto, vals, scratch) {
 function makeScratch(maxL, maxS) {
   return {
     fwd: new Uint8Array((maxL + 1) * maxS), bwd: new Uint8Array((maxL + 1) * maxS),
+    fwdS: new Int32Array((maxL + 1) * maxS), bwdS: new Int32Array((maxL + 1) * maxS),
+    alphaS: new Int32Array((maxL + 1) * maxS), betaS: new Int32Array((maxL + 1) * maxS),
+    callId: 0,
     can0: new Uint8Array(maxL), can1: new Uint8Array(maxL),
     vals: new Int8Array(maxL),
     alpha: new Float64Array((maxL + 1) * maxS), beta: new Float64Array((maxL + 1) * maxS),
@@ -191,8 +194,9 @@ class PuzzleSolver {
     return vals;
   }
   propagate(seedLines) {
-    const inQ = new Uint8Array(this.lines.length);
-    const queue = [];
+    if (!this._pInQ) { this._pInQ = new Uint8Array(this.lines.length); this._pQueue = []; }
+    const inQ = this._pInQ, queue = this._pQueue;
+    queue.length = 0;
     const push = li => { if (!inQ[li]) { inQ[li] = 1; queue.push(li); } };
     if (seedLines) for (const li of seedLines) push(li);
     else for (let li = 0; li < this.lines.length; li++) push(li);
@@ -202,7 +206,7 @@ class PuzzleSolver {
       const line = this.lines[li];
       const vals = this.lineVals(line, this.grid);
       this.work.lineOps += line.auto.L * line.auto.S;
-      if (!linePossible(line.auto, vals, this.scratch)) return false;
+      if (!linePossible(line.auto, vals, this.scratch)) { for (let q = qh; q < queue.length; q++) inQ[queue[q]] = 0; return false; }
       const { can0, can1 } = this.scratch;
       for (let i = 0; i < line.cells.length; i++) {
         const c = line.cells[i];
@@ -258,35 +262,36 @@ PuzzleSolver.prototype.bpFactor = function (line, damping) {
     else w1[i] = sigmoid(Math.max(-LOGIT_CLAMP, Math.min(LOGIT_CLAMP, other[c])));
   }
   this.work.bpOps += 2 * L * S;
-  for (let i = 0; i <= L; i++) { for (const s of reachF[i]) alpha[i * S + s] = 0; for (const s of reachB[i]) beta[i * S + s] = 0; }
-  alpha[start] = 1;
+  const alphaS = sc.alphaS, betaS = sc.betaS, id = ++sc.callId;
+  alpha[start] = 1; alphaS[start] = id;
   for (let i = 0; i < L; i++) {
     const base = i * S, nb = (i + 1) * S, p1 = w1[i], p0 = 1 - p1;
     let sum = 0;
     for (const s of reachF[i]) {
+      if (alphaS[base + s] !== id) continue;
       const a = alpha[base + s]; if (a === 0) continue;
-      if (p0 > 0 && t0[s] >= 0) alpha[nb + t0[s]] += a * p0;
-      if (p1 > 0 && t1[s] >= 0) alpha[nb + t1[s]] += a * p1;
+      if (p0 > 0 && t0[s] >= 0) { const t = nb + t0[s]; alpha[t] = alphaS[t] === id ? alpha[t] + a * p0 : a * p0; alphaS[t] = id; }
+      if (p1 > 0 && t1[s] >= 0) { const t = nb + t1[s]; alpha[t] = alphaS[t] === id ? alpha[t] + a * p1 : a * p1; alphaS[t] = id; }
     }
-    for (const s of reachF[i + 1]) sum += alpha[nb + s];
+    for (const s of reachF[i + 1]) if (alphaS[nb + s] === id) sum += alpha[nb + s];
     if (sum === 0) return -1;
     const inv = 1 / sum;
-    for (const s of reachF[i + 1]) alpha[nb + s] *= inv;
+    for (const s of reachF[i + 1]) if (alphaS[nb + s] === id) alpha[nb + s] *= inv;
   }
   {
     const acc = reachB[L];
     if (acc.length === 0) return -1;
     const inv = 1 / acc.length;
-    for (const s of acc) beta[L * S + s] = inv;
+    for (const s of acc) { beta[L * S + s] = inv; betaS[L * S + s] = id; }
   }
   for (let i = L - 1; i >= 0; i--) {
     const base = i * S, nb = (i + 1) * S, p1 = w1[i], p0 = 1 - p1;
     let sum = 0;
     for (const s of reachB[i]) {
       let v = 0;
-      if (p0 > 0 && t0[s] >= 0 && reachBFlag[i + 1][t0[s]]) v += p0 * beta[nb + t0[s]];
-      if (p1 > 0 && t1[s] >= 0 && reachBFlag[i + 1][t1[s]]) v += p1 * beta[nb + t1[s]];
-      beta[base + s] = v; sum += v;
+      if (p0 > 0 && t0[s] >= 0 && reachBFlag[i + 1][t0[s]] && betaS[nb + t0[s]] === id) v += p0 * beta[nb + t0[s]];
+      if (p1 > 0 && t1[s] >= 0 && reachBFlag[i + 1][t1[s]] && betaS[nb + t1[s]] === id) v += p1 * beta[nb + t1[s]];
+      beta[base + s] = v; betaS[base + s] = id; sum += v;
     }
     if (sum === 0) return -1;
     const inv = 1 / sum;
@@ -299,16 +304,13 @@ PuzzleSolver.prototype.bpFactor = function (line, damping) {
     const base = i * S, nb = (i + 1) * S, p1 = w1[i], p0 = 1 - p1;
     let n1 = 0, n0 = 0;
     for (const s of reachF[i]) {
+      if (alphaS[base + s] !== id) continue;
       const a = alpha[base + s]; if (a === 0) continue;
-      if (t0[s] >= 0 && reachBFlag[i + 1][t0[s]]) n0 += a * p0 * beta[nb + t0[s]];
-      if (t1[s] >= 0 && reachBFlag[i + 1][t1[s]]) n1 += a * p1 * beta[nb + t1[s]];
+      if (t0[s] >= 0 && reachBFlag[i + 1][t0[s]] && betaS[nb + t0[s]] === id) n0 += a * p0 * beta[nb + t0[s]];
+      if (t1[s] >= 0 && reachBFlag[i + 1][t1[s]] && betaS[nb + t1[s]] === id) n1 += a * p1 * beta[nb + t1[s]];
     }
-    const tot = n0 + n1;
-    if (tot === 0) return -1;
-    const m = n1 / tot;
-    const eps = 1e-12;
-    const mc = Math.max(eps, Math.min(1 - eps, m));
-    let f = Math.log(mc / (1 - mc)) - other[c];
+    if (n0 + n1 === 0) return -1;
+    let f = n1 === 0 ? -LOGIT_CLAMP : n0 === 0 ? LOGIT_CLAMP : Math.log(n1 / n0) - other[c];
     f = Math.max(-LOGIT_CLAMP, Math.min(LOGIT_CLAMP, f));
     const old = mine[c];
     const nv = old + (1 - damping) * (f - old);
@@ -368,14 +370,16 @@ PuzzleSolver.prototype.decimateRound = function (thresh, topFrac) {
     if (this.grid[c] !== -1) continue; // derived by earlier propagation in this round
     if (this.banned && this.banned[c]) continue;
     const v = b >= 0 ? 1 : 0;
-    const snap = this.snapshot();
+    if (!this._snapG) { this._snapG = new Int8Array(this.N); this._snapK = new Uint8Array(this.N); }
+    this._snapG.set(this.grid); this._snapK.set(this.kind);
+    const restore = () => { this.grid.set(this._snapG); this.kind.set(this._snapK); };
     this.grid[c] = v; this.kind[c] = 2;
     if (this.propagate([(c / this.W) | 0, this.H + (c % this.W)])) { newly++; continue; }
-    this.restore(snap);
+    restore();
     // opposite value is forced by line logic given current fixings, if consistent
     this.grid[c] = 1 - v; this.kind[c] = 2;
     if (this.propagate([(c / this.W) | 0, this.H + (c % this.W)])) { newly++; continue; }
-    this.restore(snap); // both contradict: earlier fixings suspect; leave for CDCL core expansion
+    restore(); // both contradict: earlier fixings suspect; leave for CDCL core expansion
   }
   this.bpNeedAll = true;
   return newly;
@@ -506,7 +510,8 @@ class CDCL {
     for (let i = 0; i < this.origCount; i++) this.clauses[i].deleted = false;
     for (const lit of this.implAdds) { this.implLit[lit].pop(); this.implCi[lit].pop(); }
     this.implAdds = [];
-    this.watch = Array.from({ length: 2 * (this.nVars + 1) }, () => []);
+    if (!this.watch) this.watch = Array.from({ length: 2 * (this.nVars + 1) }, () => []);
+    else for (let i = 0; i < this.watch.length; i++) this.watch[i].length = 0;
     for (let ci = 0; ci < this.origCount; ci++) {
       const lits = this.clauses[ci].lits;
       if (lits.length >= 3) { this.watch[lits[0]].push(ci); this.watch[lits[1]].push(ci); }
@@ -529,14 +534,16 @@ class CDCL {
     return true;
   }
   propagate() {
+    const assign = this.assign, clauses = this.clauses;
+    const valOf = l => { const a = assign[l >> 1]; return a < 0 ? -1 : (((a === 1) !== ((l & 1) === 1)) ? 1 : 0); };
     while (this.qhead < this.trail.length) {
       const p = this.trail[this.qhead++];
       const falseLit = negLit(p);
       const il = this.implLit[falseLit], ic = this.implCi[falseLit];
       for (let ii = 0; ii < il.length; ii++) {
-        const ci = ic[ii], cl = this.clauses[ci];
+        const ci = ic[ii], cl = clauses[ci];
         if (cl.deleted) continue;
-        const implied = il[ii], v = this.val(implied);
+        const implied = il[ii], v = valOf(implied);
         if (v === 0) return ci;
         if (v === -1) {
           if (cl.lits[0] !== implied) { const t = cl.lits[0]; cl.lits[0] = implied; cl.lits[1] = t; }
@@ -548,21 +555,21 @@ class CDCL {
       let conflict = -1;
       while (i < ws.length) {
         const ci = ws[i++];
-        const cl = this.clauses[ci];
+        const cl = clauses[ci];
         if (cl.deleted) continue;
         const lits = cl.lits;
         if (lits[0] === falseLit) { lits[0] = lits[1]; lits[1] = falseLit; }
         // lits[1] is the false watched lit
-        if (this.val(lits[0]) === 1) { ws[j++] = ci; continue; }
+        if (valOf(lits[0]) === 1) { ws[j++] = ci; continue; }
         let found = -1;
-        for (let k = 2; k < lits.length; k++) if (this.val(lits[k]) !== 0) { found = k; break; }
+        for (let k = 2; k < lits.length; k++) if (valOf(lits[k]) !== 0) { found = k; break; }
         if (found >= 0) {
           const t = lits[1]; lits[1] = lits[found]; lits[found] = t;
           this.watch[lits[1]].push(ci);
           continue;
         }
         ws[j++] = ci;
-        const v0 = this.val(lits[0]);
+        const v0 = valOf(lits[0]);
         if (v0 === 0) { conflict = ci; break; }
         if (!this.enqueue(lits[0], ci)) { conflict = ci; break; }
       }
