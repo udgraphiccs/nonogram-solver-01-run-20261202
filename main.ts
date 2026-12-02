@@ -954,7 +954,7 @@ PuzzleSolver.prototype.attempt = function (cfg, budgets) {
   const bpDecimate = () => {
     this.bpNeedAll = true;
     for (let round = 0; round < 120; round++) {
-      const r = this.runBP(15, 0.005, 0.3, budgets.bpCap);
+      const r = this.runBP(25, 0.005, 0.3, budgets.bpCap);
       if (r === 'contra') return;
       const comp = this.completionGrid();
       if (this.verifyGrid(comp)) { this.solution = comp; return; }
@@ -1193,7 +1193,7 @@ function writeOutput(id, solver) {
   writeFileSync(join(O, id, 'solution.txt'), rows.join('\n') + '\n');
 }
 function main() {
-  const TOTAL_UNITS = 500000000;
+  const TOTAL_UNITS = 650000000;
   const ids = readdirSync(I).sort();
   const solvers = ids.map(id => {
     const p = parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
@@ -1209,7 +1209,7 @@ function main() {
   for (let oi = 0; oi < order.length; oi++) {
     const { id, solver } = order[oi];
     const consumed = solvers.reduce((a, { solver: s }) => a + workUnits(s), 0);
-    const share = Math.max(2000000, (TOTAL_UNITS - consumed) / (order.length - oi) * 1.4);
+    const share = Math.max(2000000, (TOTAL_UNITS - consumed) / (order.length - oi) * 1.6);
     try { solveOne(solver, 1, share); } catch (e) { if (process.env.NONO_DEBUG) console.error('pass1 error', e); }
     writeOutput(id, solver);
   }
