@@ -983,7 +983,7 @@ PuzzleSolver.prototype.attempt = function (cfg, budgets) {
     if (res.status !== 'unsat0') break;
     if (res.coreCells.length > 0) {
       let core = res.coreCells;
-      if (core.length > 80) core = core.slice().sort((a, b) => Math.abs(this.belief(a)) - Math.abs(this.belief(b))).slice(0, 80);
+      if (core.length > 80) core = core.slice().sort((a, b) => Math.abs(this.belief(a)) - Math.abs(this.belief(b))).slice(0, Math.ceil(core.length * 0.3));
       this.unfixCells(core);
     }
     else if (this.unfixLowest(0.05) === 0) break;
