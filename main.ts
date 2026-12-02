@@ -471,8 +471,8 @@ class CDCL {
     for (let ci = 0; ci < this.origCount; ci++) {
       const lits = this.clauses[ci].lits;
       if (lits.length === 2) {
-        this.implLit[negLit(lits[0])].push(lits[1]); this.implCi[negLit(lits[0])].push(ci);
-        this.implLit[negLit(lits[1])].push(lits[0]); this.implCi[negLit(lits[1])].push(ci);
+        this.implLit[lits[0]].push(lits[1]); this.implCi[lits[0]].push(ci);
+        this.implLit[lits[1]].push(lits[0]); this.implCi[lits[1]].push(ci);
       }
     }
     this.implAdds = [];
@@ -626,8 +626,8 @@ class CDCL {
     const ci = this.clauses.length;
     this.clauses.push({ lits: Int32Array.from(lits), learnt: true, lbd, deleted: false });
     if (lits.length === 2) {
-      this.implLit[negLit(lits[0])].push(lits[1]); this.implCi[negLit(lits[0])].push(ci); this.implAdds.push(negLit(lits[0]));
-      this.implLit[negLit(lits[1])].push(lits[0]); this.implCi[negLit(lits[1])].push(ci); this.implAdds.push(negLit(lits[1]));
+      this.implLit[lits[0]].push(lits[1]); this.implCi[lits[0]].push(ci); this.implAdds.push(lits[0]);
+      this.implLit[lits[1]].push(lits[0]); this.implCi[lits[1]].push(ci); this.implAdds.push(lits[1]);
     } else if (lits.length >= 3) { this.watch[lits[0]].push(ci); this.watch[lits[1]].push(ci); }
     return ci;
   }
