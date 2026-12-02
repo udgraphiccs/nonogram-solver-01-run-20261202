@@ -384,23 +384,40 @@ PuzzleSolver.prototype.decimateRound = function (thresh, topFrac) {
     }
     return seed;
   };
-  const applyBatch = cells => {
-    const snap = this.snapshot();
-    for (const c of cells) { this.grid[c] = this.belief(c) >= 0 ? 1 : 0; this.kind[c] = 2; }
-    if (this.propagate(seedOf(cells))) return cells.length;
-    this.restore(snap);
-    if (cells.length === 1) {
-      const c = cells[0], v = this.belief(c) >= 0 ? 1 : 0;
-      this.grid[c] = 1 - v; this.kind[c] = 2;
-      if (this.propagate(seedOf(cells))) return 1;
-      this.restore(snap);
-      if (this.banned) this.banned[c] = 1;
-      return 0;
-    }
-    const mid = cells.length >> 1;
-    return applyBatch(cells.slice(0, mid)) + applyBatch(cells.slice(mid));
+  const snap = this.snapshot();
+  const lineOk = li => {
+    const line = this.lines[li];
+    this.work.lineOps += line.auto.reachWork;
+    return linePossible(line.auto, this.lineVals(line, this.grid), this.scratch);
   };
-  const newly = applyBatch(batch);
+  const accepted = [];
+  for (const c of batch) {
+    if (this.grid[c] !== -1) continue;
+    const r = (c / this.W) | 0, col = this.H + (c % this.W);
+    const v = this.belief(c) >= 0 ? 1 : 0;
+    this.grid[c] = v; this.kind[c] = 2;
+    if (lineOk(r) && lineOk(col)) { accepted.push(c); continue; }
+    this.grid[c] = 1 - v;
+    if (lineOk(r) && lineOk(col)) { accepted.push(c); continue; }
+    this.grid[c] = -1; this.kind[c] = 0;
+    if (this.banned) this.banned[c] = 1;
+  }
+  if (accepted.length === 0) { this.bpNeedAll = true; return 0; }
+  if (this.propagate(seedOf(accepted))) { this.bpNeedAll = true; return accepted.length; }
+  // full propagation contradicted: fall back to one-by-one with propagation
+  this.restore(snap);
+  let newly = 0;
+  for (const c of accepted) {
+    if (this.grid[c] !== -1) continue;
+    const s2 = this.snapshot();
+    this.grid[c] = this.belief(c) >= 0 ? 1 : 0; this.kind[c] = 2;
+    if (this.propagate(seedOf([c]))) { newly++; continue; }
+    this.restore(s2);
+    this.grid[c] = this.belief(c) >= 0 ? 0 : 1; this.kind[c] = 2;
+    if (this.propagate(seedOf([c]))) { newly++; continue; }
+    this.restore(s2);
+    if (this.banned) this.banned[c] = 1;
+  }
   this.bpNeedAll = true;
   return newly;
 };
@@ -927,7 +944,7 @@ PuzzleSolver.prototype.attempt = function (cfg, budgets) {
   const bpDecimate = () => {
     this.bpNeedAll = true;
     for (let round = 0; round < 120; round++) {
-      const r = this.runBP(30, 0.005, 0.3, budgets.bpCap);
+      const r = this.runBP(10, 0.005, 0.3, budgets.bpCap);
       if (r === 'contra') return;
       const comp = this.completionGrid();
       if (this.verifyGrid(comp)) { this.solution = comp; return; }
@@ -1103,7 +1120,7 @@ function solveOne(solver, pass, shareUnits) {
       propsCap: w.cdclProps + Math.min(4000000, shareUnits * 0.15 / 25),
       conflicts: 35000,
     };
-    if (solver.attempt({ thresh: 6, topFrac: 0.03, target: 0.95 }, budgets)) return true;
+    if (solver.attempt({ thresh: 6, topFrac: 0.05, target: 0.95 }, budgets)) return true;
     solver.localSearch(2500, w.lineOps + solver.N * 4000);
     return !!solver.solution;
   }
