@@ -683,3 +683,234 @@ class CDCL {
     return g;
   }
 }
+
+// ---------- orchestration ----------
+PuzzleSolver.prototype.gridCost = function (grid) {
+  let total = 0;
+  for (const line of this.lines) total += lineMinFlips(line.auto, this.lineVals(line, grid), this.scratch);
+  return total;
+};
+PuzzleSolver.prototype.resetToBase = function () {
+  for (let i = 0; i < this.N; i++) if (this.kind[i] !== 1) { this.grid[i] = -1; this.kind[i] = 0; }
+  return this.propagate(null);
+};
+PuzzleSolver.prototype.unfixCells = function (cells) {
+  for (const c of cells) if (this.kind[c] === 2) { this.kind[c] = 0; this.grid[c] = -1; }
+};
+PuzzleSolver.prototype.unfixLowest = function (frac) {
+  const dec = [];
+  for (let c = 0; c < this.N; c++) if (this.kind[c] === 2) dec.push(c);
+  if (dec.length === 0) return 0;
+  dec.sort((a, b) => (Math.abs(this.belief(a)) - Math.abs(this.belief(b))) || (a - b));
+  const n = Math.max(1, Math.ceil(dec.length * frac));
+  this.unfixCells(dec.slice(0, n));
+  return n;
+};
+PuzzleSolver.prototype.cellUnits = function (includeDecimated) {
+  const units = [];
+  for (let c = 0; c < this.N; c++) {
+    if (this.kind[c] === 1 || (includeDecimated && this.kind[c] === 2))
+      units.push(litOf(c + 1, this.grid[c] === 0));
+  }
+  return units;
+};
+PuzzleSolver.prototype.ensureCDCL = function () {
+  if (!this.cdcl) {
+    this.enc = buildEncoding(this);
+    this.cdcl = new CDCL(this.enc, this);
+  }
+  for (let c = 0; c < this.N; c++) this.cdcl.polarity[c + 1] = this.belief(c) >= 0 ? 1 : 0;
+  return this.cdcl;
+};
+// One BP+decimation+CDCL-repair attempt. Returns true if solved.
+PuzzleSolver.prototype.attempt = function (cfg, budgets) {
+  if (!this.resetToBase()) return false;
+  if (this.isComplete()) { if (this.verifyGrid(this.grid)) { this.solution = Int8Array.from(this.grid); return true; } return false; }
+  const bpStart = this.work.bpOps;
+  for (let round = 0; round < 90; round++) {
+    const r = this.runBP(25, 0.01, 0.3, bpStart + budgets.bpOps);
+    if (r === 'contra') break;
+    const comp = this.completionGrid();
+    if (this.verifyGrid(comp)) { this.solution = comp; return true; }
+    if (this.countFixed() >= cfg.target * this.N) break;
+    const newly = this.decimateRound(cfg.thresh, cfg.topFrac);
+    if (this.isComplete()) {
+      if (this.verifyGrid(this.grid)) { this.solution = Int8Array.from(this.grid); return true; }
+      break;
+    }
+    if (newly === 0) break;
+    if (this.work.bpOps - bpStart > budgets.bpOps) break;
+  }
+  const cdcl = this.ensureCDCL();
+  for (let coreRound = 0; coreRound <= 6; coreRound++) {
+    const res = cdcl.solve(this.cellUnits(true), budgets.conflicts);
+    if (res.status === 'sat') { if (this.verifyGrid(res.grid)) { this.solution = res.grid; return true; } break; }
+    if (res.status !== 'unsat0') break;
+    if (res.coreCells.length > 0) this.unfixCells(res.coreCells);
+    else if (this.unfixLowest(0.05) === 0) break;
+    let ok = this.recomputeDerived();
+    let guard = 0;
+    while (!ok && guard++ < 8) { if (this.unfixLowest(0.1) === 0) break; ok = this.recomputeDerived(); }
+    if (!ok) break;
+    if (this.isComplete() && this.verifyGrid(this.grid)) { this.solution = Int8Array.from(this.grid); return true; }
+    this.runBP(10, 0.02, 0.3, bpStart + budgets.bpOps * 2);
+    for (let c = 0; c < this.N; c++) cdcl.polarity[c + 1] = this.belief(c) >= 0 ? 1 : 0;
+  }
+  return false;
+};
+PuzzleSolver.prototype.fullCDCL = function (conflictBudget) {
+  if (!this.resetToBase()) return false;
+  const cdcl = this.ensureCDCL();
+  const res = cdcl.solve(this.cellUnits(false), conflictBudget);
+  if (res.status === 'sat' && this.verifyGrid(res.grid)) { this.solution = res.grid; return true; }
+  return false;
+};
+// ---------- local search fallback (min-conflicts on line flip costs) ----------
+function lineMarginals(auto, vals, scratch, out0, out1) {
+  const { L, S, t0, t1, accept, start } = auto;
+  const INF = 1e9;
+  const fwd = scratch.alpha, bwd = scratch.beta; // reuse as cost arrays (values < INF)
+  fwd.fill(INF, 0, (L + 1) * S); bwd.fill(INF, 0, (L + 1) * S);
+  fwd[start] = 0;
+  for (let i = 0; i < L; i++) {
+    const base = i * S, nb = (i + 1) * S, v = vals[i];
+    for (let s = 0; s < S; s++) {
+      const c = fwd[base + s]; if (c >= INF) continue;
+      if (t0[s] >= 0) { const nc = c + (v === 1 ? 1 : 0); if (nc < fwd[nb + t0[s]]) fwd[nb + t0[s]] = nc; }
+      if (t1[s] >= 0) { const nc = c + (v === 0 ? 1 : 0); if (nc < fwd[nb + t1[s]]) fwd[nb + t1[s]] = nc; }
+    }
+  }
+  for (let s = 0; s < S; s++) if (accept[s]) bwd[L * S + s] = 0;
+  for (let i = L - 1; i >= 0; i--) {
+    const base = i * S, nb = (i + 1) * S, v = vals[i];
+    for (let s = 0; s < S; s++) {
+      let best = INF;
+      if (t0[s] >= 0 && bwd[nb + t0[s]] < INF) best = Math.min(best, (v === 1 ? 1 : 0) + bwd[nb + t0[s]]);
+      if (t1[s] >= 0 && bwd[nb + t1[s]] < INF) best = Math.min(best, (v === 0 ? 1 : 0) + bwd[nb + t1[s]]);
+      bwd[base + s] = best;
+    }
+  }
+  let total = INF;
+  for (let s = 0; s < S; s++) if (accept[s]) total = Math.min(total, fwd[L * S + s]);
+  for (let i = 0; i < L; i++) {
+    const base = i * S, nb = (i + 1) * S, v = vals[i];
+    let c0 = INF, c1 = INF;
+    for (let s = 0; s < S; s++) {
+      const f = fwd[base + s]; if (f >= INF) continue;
+      if (t0[s] >= 0 && bwd[nb + t0[s]] < INF) c0 = Math.min(c0, f + (v === 1 ? 1 : 0) + bwd[nb + t0[s]]);
+      if (t1[s] >= 0 && bwd[nb + t1[s]] < INF) c1 = Math.min(c1, f + (v === 0 ? 1 : 0) + bwd[nb + t1[s]]);
+    }
+    out0[i] = c0; out1[i] = c1;
+  }
+  return total;
+}
+PuzzleSolver.prototype.localSearch = function (maxSteps) {
+  const grid = this.completionGrid();
+  const nLines = this.lines.length;
+  const lineCost = new Float64Array(nLines);
+  const marg0 = [], marg1 = [];
+  for (let li = 0; li < nLines; li++) {
+    marg0.push(new Float64Array(this.lines[li].cells.length));
+    marg1.push(new Float64Array(this.lines[li].cells.length));
+  }
+  const computeLine = li => {
+    const line = this.lines[li];
+    lineCost[li] = lineMarginals(line.auto, this.lineVals(line, grid), this.scratch, marg0[li], marg1[li]);
+  };
+  let total = 0;
+  for (let li = 0; li < nLines; li++) { computeLine(li); total += lineCost[li]; }
+  let best = Int8Array.from(grid), bestTotal = total;
+  if (total === 0) { this.solution = grid; return true; }
+  const tabuUntil = new Int32Array(this.N).fill(-1);
+  const flipDelta = c => {
+    const r = (c / this.W) | 0, col = c % this.W, liR = r, liC = this.H + col;
+    const v = grid[c];
+    const newCost = (li, pos) => {
+      const keep = v === 1 ? marg1[li][pos] : marg0[li][pos];
+      const flip = v === 1 ? marg0[li][pos] : marg1[li][pos];
+      return Math.min(flip - 1, keep + 1);
+    };
+    return (newCost(liR, col) - lineCost[liR]) + (newCost(liC, r) - lineCost[liC]);
+  };
+  for (let step = 0; step < maxSteps; step++) {
+    // pick a violated line (deterministic rng)
+    const violated = [];
+    for (let li = 0; li < nLines; li++) if (lineCost[li] > 0) violated.push(li);
+    if (violated.length === 0) break;
+    const li = violated[(this.rng() * violated.length) | 0];
+    const cells = this.lines[li].cells;
+    let chosen = -1, chosenDelta = Infinity;
+    const randomWalk = this.rng() < 0.08;
+    for (let i = 0; i < cells.length; i++) {
+      const c = cells[i];
+      const d = flipDelta(c);
+      const tabu = tabuUntil[c] > step && total + d >= bestTotal;
+      if (tabu) continue;
+      if (randomWalk) { if (this.rng() < 0.3) { chosen = c; chosenDelta = d; break; } }
+      else if (d < chosenDelta || (d === chosenDelta && this.rng() < 0.5)) { chosen = c; chosenDelta = d; }
+    }
+    if (chosen < 0) { // all tabu: pick first cell
+      chosen = cells[(this.rng() * cells.length) | 0];
+      chosenDelta = flipDelta(chosen);
+    }
+    grid[chosen] = 1 - grid[chosen];
+    tabuUntil[chosen] = step + 7 + ((this.rng() * 10) | 0);
+    const r = (chosen / this.W) | 0, col = chosen % this.W;
+    total -= lineCost[r] + lineCost[this.H + col];
+    computeLine(r); computeLine(this.H + col);
+    total += lineCost[r] + lineCost[this.H + col];
+    if (total < bestTotal) { bestTotal = total; best = Int8Array.from(grid); if (total === 0) break; }
+  }
+  this.bestGrid = best; this.bestCost = bestTotal;
+  if (bestTotal === 0 && this.verifyGrid(best)) { this.solution = best; return true; }
+  return false;
+};
+// ---------- driver ----------
+function solveOne(solver, pass) {
+  if (!solver.basePropagate()) { solver.bestGrid = solver.completionGrid(); return false; }
+  if (solver.isComplete() && solver.verifyGrid(solver.grid)) { solver.solution = Int8Array.from(solver.grid); return true; }
+  let iterCost = 0;
+  for (const line of solver.lines) iterCost += 2 * line.auto.L * line.auto.S;
+  if (pass === 1) {
+    const budgets = { bpOps: iterCost * 320, conflicts: 40000 };
+    if (solver.attempt({ thresh: 6, topFrac: 0.02, target: 0.95 }, budgets)) return true;
+    solver.localSearch(3000);
+    return !!solver.solution;
+  }
+  const budgets = { bpOps: iterCost * 900, conflicts: 160000 };
+  if (solver.attempt({ thresh: 9, topFrac: 0.01, target: 0.90 }, budgets)) return true;
+  if (solver.fullCDCL(220000)) return true;
+  if (solver.attempt({ thresh: 4, topFrac: 0.03, target: 0.97 }, budgets)) return true;
+  if (solver.localSearch(30000)) return true;
+  if (solver.fullCDCL(400000)) return true;
+  return !!solver.solution;
+}
+function main() {
+  const ids = readdirSync(I).sort();
+  const solvers = ids.map(id => {
+    const p = parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
+    return { id, solver: new PuzzleSolver(p) };
+  });
+  const order = [...solvers].sort((a, b) => a.solver.N - b.solver.N);
+  for (const { solver } of order) solveOne(solver, 1);
+  for (const { solver } of order) if (!solver.solution) solveOne(solver, 2);
+  for (const { id, solver } of solvers) {
+    let grid = solver.solution;
+    if (!grid) {
+      grid = solver.bestGrid && solver.bestCost !== undefined && solver.bestCost <= solver.gridCost(solver.completionGrid())
+        ? solver.bestGrid : solver.completionGrid();
+    }
+    const rows = [];
+    for (let r = 0; r < solver.H; r++) {
+      let s = '';
+      for (let c = 0; c < solver.W; c++) s += grid[r * solver.W + c] === 1 ? '#' : '.';
+      rows.push(s);
+    }
+    mkdirSync(join(O, id), { recursive: true });
+    writeFileSync(join(O, id, 'solution.txt'), rows.join('\n') + '\n');
+    if (process.env.NONO_DEBUG) {
+      console.error(`${id} ${solver.W}x${solver.H} solved=${!!solver.solution} bpOps=${solver.work.bpOps} lineOps=${solver.work.lineOps} cdclConflicts=${solver.work.cdclConflicts} cdclProps=${solver.work.cdclProps} cost=${solver.gridCost(grid)}`);
+    }
+  }
+}
+main();
