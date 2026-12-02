@@ -309,8 +309,12 @@ PuzzleSolver.prototype.bpFactor = function (line, damping) {
       if (t0[s] >= 0 && reachBFlag[i + 1][t0[s]] && betaS[nb + t0[s]] === id) n0 += a * p0 * beta[nb + t0[s]];
       if (t1[s] >= 0 && reachBFlag[i + 1][t1[s]] && betaS[nb + t1[s]] === id) n1 += a * p1 * beta[nb + t1[s]];
     }
-    if (n0 + n1 === 0) return -1;
-    let f = n1 === 0 ? -LOGIT_CLAMP : n0 === 0 ? LOGIT_CLAMP : Math.log(n1 / n0) - other[c];
+    const tot = n0 + n1;
+    if (tot === 0) return -1;
+    const m = n1 / tot;
+    const eps = 1e-12;
+    const mc = Math.max(eps, Math.min(1 - eps, m));
+    let f = Math.log(mc / (1 - mc)) - other[c];
     f = Math.max(-LOGIT_CLAMP, Math.min(LOGIT_CLAMP, f));
     const old = mine[c];
     const nv = old + (1 - damping) * (f - old);
