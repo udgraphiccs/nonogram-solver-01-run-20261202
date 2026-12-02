@@ -543,7 +543,8 @@ class CDCL {
     this.trail = []; this.trailLim = []; this.qhead = 0;
     this.decisionLevel = 0; this.cellsAssigned = 0; this.conflicts = 0; this.restarts = 0;
     this.heap = []; this.heapPos.fill(-1);
-    for (let v = 1; v <= this.nVars; v++) { this.heapPos[v] = this.heap.length; this.heap.push(v); }
+    // branch on cell vars only; aux vars are assigned by propagation/theory
+    for (let v = 1; v <= this.solver.N; v++) { this.heapPos[v] = this.heap.length; this.heap.push(v); }
     for (let i = (this.heap.length >> 1) - 1; i >= 0; i--) this.heapDown(i);
   }
   enqueue(l, reason) {
@@ -616,8 +617,7 @@ class CDCL {
       const v = varOf(this.trail[i]);
       this.polarity[v] = this.assign[v];
       this.assign[v] = -1; this.reason[v] = -1;
-      if (v <= this.solver.N) { this.cellsAssigned--; this.markDirtyCell(v - 1); }
-      this.heapInsert(v);
+      if (v <= this.solver.N) { this.cellsAssigned--; this.markDirtyCell(v - 1); this.heapInsert(v); }
     }
     this.trail.length = target;
     this.trailLim.length = lvl;
@@ -750,23 +750,8 @@ class CDCL {
         else if (scratch.can1[i] && !scratch.can0[i]) forced.push([cells[i], 1, i]);
       }
       if (forced.length === 0) continue;
-      // minimize antecedent subset that still forces all forced cells (small lines only)
-      let subset = assigned.slice();
-      if (subset.length > 0 && subset.length <= 25) {
-        for (const c of assigned) {
-          if (subset.length === 0) break;
-          const trial = subset.filter(x => x !== c);
-          const tset = new Set(trial);
-          for (let i = 0; i < cells.length; i++) vals[i] = tset.has(cells[i]) ? this.assign[cells[i] + 1] : -1;
-          solver.work.lineOps += auto.reachWork;
-          if (!linePossible(auto, vals, scratch)) continue;
-          let still = true;
-          for (const [fc, fv, pos] of forced) {
-            if (fv === 0 ? scratch.can1[pos] : scratch.can0[pos]) { still = false; break; }
-          }
-          if (still) subset = trial;
-        }
-      }
+      // antecedents: all assigned cells in the line (valid explanation; no minimization)
+      const subset = assigned;
       const anteLits = subset.map(falseLitOf).sort((a, b) => this.level[varOf(b)] - this.level[varOf(a)]);
       const lbd = lbdOf([...subset.map(c => c + 1), 0].map(v => v === 0 ? -1 : v).filter(v => v > 0));
       for (const [fc, fv] of forced) {
@@ -1004,7 +989,8 @@ function lineMarginals(auto, vals, scratch, out0, out1) {
   }
   return total;
 }
-PuzzleSolver.prototype.localSearch = function (maxSteps) {
+PuzzleSolver.prototype.localSearch = function (maxSteps, lineCap) {
+  if (lineCap === undefined) lineCap = Infinity;
   const grid = this.completionGrid();
   const nLines = this.lines.length;
   const lineCost = new Float64Array(nLines);
@@ -1034,6 +1020,7 @@ PuzzleSolver.prototype.localSearch = function (maxSteps) {
     return (newCost(liR, col) - lineCost[liR]) + (newCost(liC, r) - lineCost[liC]);
   };
   for (let step = 0; step < maxSteps; step++) {
+    if (this.work.lineOps > lineCap) break;
     // pick a violated line (deterministic rng)
     const violated = [];
     for (let li = 0; li < nLines; li++) if (lineCost[li] > 0) violated.push(li);
@@ -1082,7 +1069,7 @@ function solveOne(solver, pass, shareUnits) {
       conflicts: 35000,
     };
     if (solver.attempt({ thresh: 6, topFrac: 0.03, target: 0.95 }, budgets)) return true;
-    solver.localSearch(2500);
+    solver.localSearch(2500, w.lineOps + solver.N * 4000);
     return !!solver.solution;
   }
   const startUnits = workUnits(solver);
@@ -1095,7 +1082,7 @@ function solveOne(solver, pass, shareUnits) {
   if (solver.attempt({ thresh: 9, topFrac: 0.01, target: 0.90 }, budgets)) return true;
   if (solver.fullCDCL(150000, budgets)) return true;
   if (solver.attempt({ thresh: 4, topFrac: 0.04, target: 0.97 }, budgets)) return true;
-  if (solver.localSearch(20000)) return true;
+  if (solver.localSearch(20000, budgets.lineCap)) return true;
   if (workUnits(solver) - startUnits < shareUnits * 0.8 && solver.fullCDCL(250000, budgets)) return true;
   return !!solver.solution;
 }
