@@ -221,3 +221,128 @@ class PuzzleSolver {
     return this.propagate(null);
   }
 }
+
+// ---------- belief propagation ----------
+const LOGIT_CLAMP = 30;
+function sigmoid(x) { return x >= 0 ? 1 / (1 + Math.exp(-x)) : (e => e / (1 + e))(Math.exp(x)); }
+// One factor->variable update for a line. Returns max |message change|, or -1 on contradiction.
+PuzzleSolver.prototype.bpFactor = function (line, damping) {
+  const { L, S, t0, t1, accept, start } = line.auto;
+  const sc = this.scratch, alpha = sc.alpha, beta = sc.beta, w1 = sc.w1;
+  const other = line.isRow ? this.colMsg : this.rowMsg;
+  const mine = line.isRow ? this.rowMsg : this.colMsg;
+  for (let i = 0; i < L; i++) {
+    const c = line.cells[i];
+    if (this.grid[c] !== -1) w1[i] = this.grid[c]; // 0 or 1 hard
+    else w1[i] = sigmoid(Math.max(-LOGIT_CLAMP, Math.min(LOGIT_CLAMP, other[c])));
+  }
+  this.work.bpOps += 2 * L * S;
+  alpha.fill(0, 0, (L + 1) * S); beta.fill(0, 0, (L + 1) * S);
+  alpha[start] = 1;
+  for (let i = 0; i < L; i++) {
+    const base = i * S, nb = (i + 1) * S, p1 = w1[i], p0 = 1 - p1;
+    let sum = 0;
+    for (let s = 0; s < S; s++) {
+      const a = alpha[base + s]; if (a === 0) continue;
+      if (p0 > 0 && t0[s] >= 0) alpha[nb + t0[s]] += a * p0;
+      if (p1 > 0 && t1[s] >= 0) alpha[nb + t1[s]] += a * p1;
+    }
+    for (let s = 0; s < S; s++) sum += alpha[nb + s];
+    if (sum === 0) return -1;
+    const inv = 1 / sum;
+    for (let s = 0; s < S; s++) alpha[nb + s] *= inv;
+  }
+  {
+    let sum = 0;
+    for (let s = 0; s < S; s++) if (accept[s]) { beta[L * S + s] = 1; sum++; }
+    if (sum === 0) return -1;
+    const inv = 1 / sum;
+    for (let s = 0; s < S; s++) beta[L * S + s] *= inv;
+  }
+  for (let i = L - 1; i >= 0; i--) {
+    const base = i * S, nb = (i + 1) * S, p1 = w1[i], p0 = 1 - p1;
+    let sum = 0;
+    for (let s = 0; s < S; s++) {
+      let v = 0;
+      if (p0 > 0 && t0[s] >= 0) v += p0 * beta[nb + t0[s]];
+      if (p1 > 0 && t1[s] >= 0) v += p1 * beta[nb + t1[s]];
+      beta[base + s] = v; sum += v;
+    }
+    if (sum === 0) return -1;
+    const inv = 1 / sum;
+    for (let s = 0; s < S; s++) beta[base + s] *= inv;
+  }
+  let maxChange = 0;
+  for (let i = 0; i < L; i++) {
+    const c = line.cells[i];
+    if (this.grid[c] !== -1) continue;
+    const base = i * S, nb = (i + 1) * S, p1 = w1[i], p0 = 1 - p1;
+    let n1 = 0, n0 = 0;
+    for (let s = 0; s < S; s++) {
+      const a = alpha[base + s]; if (a === 0) continue;
+      if (t0[s] >= 0) n0 += a * p0 * beta[nb + t0[s]];
+      if (t1[s] >= 0) n1 += a * p1 * beta[nb + t1[s]];
+    }
+    const tot = n0 + n1;
+    if (tot === 0) return -1;
+    const m = n1 / tot;
+    const eps = 1e-12;
+    const mc = Math.max(eps, Math.min(1 - eps, m));
+    let f = Math.log(mc / (1 - mc)) - other[c];
+    f = Math.max(-LOGIT_CLAMP, Math.min(LOGIT_CLAMP, f));
+    const old = mine[c];
+    const nv = old + (1 - damping) * (f - old);
+    mine[c] = nv;
+    const ch = Math.abs(nv - old);
+    if (ch > maxChange) maxChange = ch;
+  }
+  return maxChange;
+};
+// Run BP iterations until convergence or budget. Returns 'ok' | 'contra' | 'budget'.
+PuzzleSolver.prototype.runBP = function (maxIter, tol, damping, bpBudget) {
+  for (let it = 0; it < maxIter; it++) {
+    let maxChange = 0;
+    for (const line of this.lines) {
+      const ch = this.bpFactor(line, damping);
+      if (ch < 0) return 'contra';
+      if (ch > maxChange) maxChange = ch;
+    }
+    if (this.work.bpOps > bpBudget) return 'budget';
+    if (maxChange < tol) return 'ok';
+  }
+  return 'ok';
+};
+PuzzleSolver.prototype.belief = function (c) { return this.rowMsg[c] + this.colMsg[c]; };
+// Completion grid from current beliefs (fixed cells keep their value).
+PuzzleSolver.prototype.completionGrid = function () {
+  const g = new Int8Array(this.N);
+  for (let c = 0; c < this.N; c++) g[c] = this.grid[c] !== -1 ? this.grid[c] : (this.belief(c) >= 0 ? 1 : 0);
+  return g;
+};
+// Decimation round: fix confident cells greedily, each followed by exact
+// propagation; on contradiction try the opposite value, else leave unfixed.
+// Returns number of newly decimated cells.
+PuzzleSolver.prototype.decimateRound = function (thresh, topFrac) {
+  const unfixed = [];
+  for (let c = 0; c < this.N; c++) if (this.grid[c] === -1) unfixed.push(c);
+  if (unfixed.length === 0) return 0;
+  unfixed.sort((a, b) => (Math.abs(this.belief(b)) - Math.abs(this.belief(a))) || (a - b));
+  const topN = Math.max(1, Math.ceil(unfixed.length * topFrac));
+  let newly = 0;
+  for (let rank = 0; rank < unfixed.length; rank++) {
+    const c = unfixed[rank];
+    const b = this.belief(c);
+    if (Math.abs(b) <= thresh && rank >= topN) break;
+    if (this.grid[c] !== -1) continue; // derived by earlier propagation in this round
+    const v = b >= 0 ? 1 : 0;
+    const snap = this.snapshot();
+    this.grid[c] = v; this.kind[c] = 2;
+    if (this.propagate([(c / this.W) | 0, this.H + (c % this.W)])) { newly++; continue; }
+    this.restore(snap);
+    // opposite value is forced by line logic given current fixings, if consistent
+    this.grid[c] = 1 - v; this.kind[c] = 2;
+    if (this.propagate([(c / this.W) | 0, this.H + (c % this.W)])) { newly++; continue; }
+    this.restore(snap); // both contradict: earlier fixings suspect; leave for CDCL core expansion
+  }
+  return newly;
+};
