@@ -374,7 +374,7 @@ PuzzleSolver.prototype.decimateRound = function (thresh, topFrac) {
   unfixed.sort((a, b) => (Math.abs(this.belief(b)) - Math.abs(this.belief(a))) || (a - b));
   const topN = Math.max(1, Math.ceil(unfixed.length * topFrac));
   const batch = [];
-  for (let rank = 0; rank < unfixed.length && batch.length < 200; rank++) {
+  for (let rank = 0; rank < unfixed.length && batch.length < 500; rank++) {
     const c = unfixed[rank];
     if (Math.abs(this.belief(c)) <= thresh && rank >= topN) break;
     batch.push(c);
@@ -1133,7 +1133,7 @@ function solveOne(solver, pass, shareUnits) {
       propsCap: w.cdclProps + propsAll * 0.55,
       conflicts: 35000,
     };
-    if (solver.attempt({ thresh: 6, topFrac: 0.05, target: 0.95 }, budgetsA)) return true;
+    if (solver.attempt({ thresh: 6, topFrac: 0.08, target: 0.88 }, budgetsA)) return true;
     const budgetsB = {
       bpCap: w.bpOps + bpAll,
       lineCap: w.lineOps + lineAll,
