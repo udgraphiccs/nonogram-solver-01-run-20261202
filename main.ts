@@ -78,7 +78,9 @@ function buildAutomaton(clue, L) {
     }
   }
   const reachBFlag = reachB.map(list => { const f = new Uint8Array(S); for (const s of list) f[s] = 1; return f; });
-  return { clue, L, k, S, t0, t1, accept, start, reachF, reachB, reachBFlag };
+  let reachWork = 0;
+  for (let i = 0; i <= L; i++) reachWork += reachF[i].length + reachB[i].length;
+  return { clue, L, k, S, t0, t1, accept, start, reachF, reachB, reachBFlag, reachWork };
 }
 // vals: Int8Array length L (-1 unknown, 0, 1). Returns ok; can0/can1 in scratch.
 function linePossible(auto, vals, scratch) {
@@ -205,7 +207,7 @@ class PuzzleSolver {
       const li = queue[qh++]; inQ[li] = 0;
       const line = this.lines[li];
       const vals = this.lineVals(line, this.grid);
-      this.work.lineOps += line.auto.L * line.auto.S;
+      this.work.lineOps += line.auto.reachWork;
       if (!linePossible(line.auto, vals, this.scratch)) { for (let q = qh; q < queue.length; q++) inQ[queue[q]] = 0; return false; }
       const { can0, can1 } = this.scratch;
       for (let i = 0; i < line.cells.length; i++) {
@@ -261,7 +263,7 @@ PuzzleSolver.prototype.bpFactor = function (line, damping) {
     if (this.grid[c] !== -1) w1[i] = this.grid[c]; // 0 or 1 hard
     else w1[i] = sigmoid(Math.max(-LOGIT_CLAMP, Math.min(LOGIT_CLAMP, other[c])));
   }
-  this.work.bpOps += 2 * L * S;
+  this.work.bpOps += line.auto.reachWork;
   const alphaS = sc.alphaS, betaS = sc.betaS, id = ++sc.callId;
   alpha[start] = 1; alphaS[start] = id;
   for (let i = 0; i < L; i++) {
@@ -721,19 +723,20 @@ class CDCL {
         vals[i] = a;
         if (a !== -1) assigned.push(cells[i]);
       }
-      solver.work.lineOps += auto.L * auto.S;
+      solver.work.lineOps += auto.reachWork;
       const ok = linePossible(auto, vals, scratch);
       const falseLitOf = c => litOf(c + 1, this.assign[c + 1] === 1);
       const lbdOf = vars => { const s = new Set(); for (const v of vars) if (this.level[v] > 0) s.add(this.level[v]); return Math.max(1, s.size); };
       if (!ok) {
-        // minimize responsible assigned subset by deletion
+        // minimize responsible assigned subset by deletion (bounded trials)
         let subset = assigned.slice();
+        let trials = 0;
         for (const c of assigned) {
-          if (subset.length <= 1) break;
+          if (subset.length <= 1 || trials++ > 30) break;
           const trial = subset.filter(x => x !== c);
           const tset = new Set(trial);
           for (let i = 0; i < cells.length; i++) vals[i] = tset.has(cells[i]) ? this.assign[cells[i] + 1] : -1;
-          solver.work.lineOps += auto.L * auto.S;
+          solver.work.lineOps += auto.reachWork;
           if (!linePossible(auto, vals, scratch)) subset = trial;
         }
         const lits = subset.map(falseLitOf).sort((a, b) => this.level[varOf(b)] - this.level[varOf(a)]);
@@ -747,15 +750,15 @@ class CDCL {
         else if (scratch.can1[i] && !scratch.can0[i]) forced.push([cells[i], 1, i]);
       }
       if (forced.length === 0) continue;
-      // minimize antecedent subset that still forces all forced cells
+      // minimize antecedent subset that still forces all forced cells (small lines only)
       let subset = assigned.slice();
-      if (subset.length > 0) {
+      if (subset.length > 0 && subset.length <= 25) {
         for (const c of assigned) {
           if (subset.length === 0) break;
           const trial = subset.filter(x => x !== c);
           const tset = new Set(trial);
           for (let i = 0; i < cells.length; i++) vals[i] = tset.has(cells[i]) ? this.assign[cells[i] + 1] : -1;
-          solver.work.lineOps += auto.L * auto.S;
+          solver.work.lineOps += auto.reachWork;
           if (!linePossible(auto, vals, scratch)) continue;
           let still = true;
           for (const [fc, fv, pos] of forced) {
@@ -937,7 +940,11 @@ PuzzleSolver.prototype.attempt = function (cfg, budgets) {
       break;
     }
     if (res.status !== 'unsat0') break;
-    if (res.coreCells.length > 0) this.unfixCells(res.coreCells);
+    if (res.coreCells.length > 0) {
+      let core = res.coreCells;
+      if (core.length > 80) core = core.slice().sort((a, b) => Math.abs(this.belief(a)) - Math.abs(this.belief(b))).slice(0, 80);
+      this.unfixCells(core);
+    }
     else if (this.unfixLowest(0.05) === 0) break;
     let ok = this.recomputeDerived();
     let guard = 0;
@@ -960,38 +967,38 @@ PuzzleSolver.prototype.fullCDCL = function (conflictBudget, caps) {
 };
 // ---------- local search fallback (min-conflicts on line flip costs) ----------
 function lineMarginals(auto, vals, scratch, out0, out1) {
-  const { L, S, t0, t1, accept, start } = auto;
+  const { L, S, t0, t1, accept, start, reachF, reachB, reachBFlag } = auto;
   const INF = 1e9;
   const fwd = scratch.alpha, bwd = scratch.beta; // reuse as cost arrays (values < INF)
   fwd.fill(INF, 0, (L + 1) * S); bwd.fill(INF, 0, (L + 1) * S);
   fwd[start] = 0;
   for (let i = 0; i < L; i++) {
     const base = i * S, nb = (i + 1) * S, v = vals[i];
-    for (let s = 0; s < S; s++) {
+    for (const s of reachF[i]) {
       const c = fwd[base + s]; if (c >= INF) continue;
       if (t0[s] >= 0) { const nc = c + (v === 1 ? 1 : 0); if (nc < fwd[nb + t0[s]]) fwd[nb + t0[s]] = nc; }
       if (t1[s] >= 0) { const nc = c + (v === 0 ? 1 : 0); if (nc < fwd[nb + t1[s]]) fwd[nb + t1[s]] = nc; }
     }
   }
-  for (let s = 0; s < S; s++) if (accept[s]) bwd[L * S + s] = 0;
+  for (const s of reachB[L]) bwd[L * S + s] = 0;
   for (let i = L - 1; i >= 0; i--) {
     const base = i * S, nb = (i + 1) * S, v = vals[i];
-    for (let s = 0; s < S; s++) {
+    for (const s of reachB[i]) {
       let best = INF;
-      if (t0[s] >= 0 && bwd[nb + t0[s]] < INF) best = Math.min(best, (v === 1 ? 1 : 0) + bwd[nb + t0[s]]);
-      if (t1[s] >= 0 && bwd[nb + t1[s]] < INF) best = Math.min(best, (v === 0 ? 1 : 0) + bwd[nb + t1[s]]);
+      if (t0[s] >= 0 && reachBFlag[i + 1][t0[s]] && bwd[nb + t0[s]] < INF) best = Math.min(best, (v === 1 ? 1 : 0) + bwd[nb + t0[s]]);
+      if (t1[s] >= 0 && reachBFlag[i + 1][t1[s]] && bwd[nb + t1[s]] < INF) best = Math.min(best, (v === 0 ? 1 : 0) + bwd[nb + t1[s]]);
       bwd[base + s] = best;
     }
   }
   let total = INF;
-  for (let s = 0; s < S; s++) if (accept[s]) total = Math.min(total, fwd[L * S + s]);
+  for (const s of reachB[L]) total = Math.min(total, fwd[L * S + s]);
   for (let i = 0; i < L; i++) {
     const base = i * S, nb = (i + 1) * S, v = vals[i];
     let c0 = INF, c1 = INF;
-    for (let s = 0; s < S; s++) {
+    for (const s of reachF[i]) {
       const f = fwd[base + s]; if (f >= INF) continue;
-      if (t0[s] >= 0 && bwd[nb + t0[s]] < INF) c0 = Math.min(c0, f + (v === 1 ? 1 : 0) + bwd[nb + t0[s]]);
-      if (t1[s] >= 0 && bwd[nb + t1[s]] < INF) c1 = Math.min(c1, f + (v === 0 ? 1 : 0) + bwd[nb + t1[s]]);
+      if (t0[s] >= 0 && reachBFlag[i + 1][t0[s]] && bwd[nb + t0[s]] < INF) c0 = Math.min(c0, f + (v === 1 ? 1 : 0) + bwd[nb + t0[s]]);
+      if (t1[s] >= 0 && reachBFlag[i + 1][t1[s]] && bwd[nb + t1[s]] < INF) c1 = Math.min(c1, f + (v === 0 ? 1 : 0) + bwd[nb + t1[s]]);
     }
     out0[i] = c0; out1[i] = c1;
   }
@@ -1008,7 +1015,7 @@ PuzzleSolver.prototype.localSearch = function (maxSteps) {
   }
   const computeLine = li => {
     const line = this.lines[li];
-    this.work.lineOps += line.auto.L * line.auto.S;
+    this.work.lineOps += line.auto.reachWork;
     lineCost[li] = lineMarginals(line.auto, this.lineVals(line, grid), this.scratch, marg0[li], marg1[li]);
   };
   let total = 0;
@@ -1065,12 +1072,12 @@ function solveOne(solver, pass, shareUnits) {
   if (!solver.basePropagate()) { solver.bestGrid = solver.completionGrid(); return false; }
   if (solver.isComplete() && solver.verifyGrid(solver.grid)) { solver.solution = Int8Array.from(solver.grid); return true; }
   let iterCost = 0;
-  for (const line of solver.lines) iterCost += 2 * line.auto.L * line.auto.S;
+  for (const line of solver.lines) iterCost += line.auto.reachWork;
   const w = solver.work;
   if (pass === 1) {
     const budgets = {
-      bpCap: w.bpOps + iterCost * 300,
-      lineCap: w.lineOps + solver.N * 16000,
+      bpCap: w.bpOps + iterCost * 350,
+      lineCap: w.lineOps + solver.N * 22000,
       propsCap: w.cdclProps + 4000000,
       conflicts: 35000,
     };
